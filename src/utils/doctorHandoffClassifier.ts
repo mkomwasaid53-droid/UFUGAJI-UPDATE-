@@ -22,15 +22,24 @@ import { TANZANIA_REGIONS } from '../data/daktariData';
 // Explicit cues where user is seeking a doctor or professional
 const EXPLICIT_DOCTOR_PATTERNS = [
   /\b(daktari|dakatri|vet|veterinary|veterinarian)\b/i,
+  /\bdkt\.?\s+[a-z]+/i,
   /\b(bwana\s+mifugo|bibi\s+mifugo)\b/i,
   /\b(afisa\s+mifugo|afisa\s+ugani|afisa\s+wa\s+mifugo)\b/i,
   /\b(mtaalamu\s+wa\s+mifugo|wataalamu\s+wa\s+mifugo)\b/i,
   /\b(tabibu\s+wa\s+mifugo)\b/i,
-  /\b(nipatie|nipe|natafuta|nahitaji|nataka|nisaidie\s+kupata)\s+(daktari|bwana\s+mifugo|afisa\s+mifugo|mtaalamu)\b/i,
-  /\b(kuna\s+daktari|yupo\s+daktari|wapi\s+nitampata\s+daktari)\b/i,
+  /\b(nipatie|nipe|nitafutie|natafuta|nahitaji|nataka|nisaidie\s+kupata|ninawezaje\s+kupata)\s+(daktari|bwana\s+mifugo|afisa\s+mifugo|mtaalamu)\b/i,
+  /\b(kuna\s+daktari|yupo\s+daktari|wapi\s+nitampata\s+daktari|daktari\s+wa\s+karibu|daktari\s+mtaani)\b/i,
   /\b(namba\s+ya\s+daktari|mawasiliano\s+ya\s+daktari)\b/i,
   /\b(nataka\s+kumuona\s+daktari|muone\s+daktari)\b/i,
-  /\b(daktari\s+wa\s+kuku|daktari\s+wa\s+ng'ombe|daktari\s+wa\s+mbuzi|daktari\s+wa\s+mifugo)\b/i
+  /\b(daktari\s+wa\s+kuku|daktari\s+wa\s+ng'ombe|daktari\s+wa\s+ngombe|daktari\s+wa\s+mbuzi|daktari\s+wa\s+mifugo)\b/i,
+  /\b(find\s+a\s+vet|veterinarian\s+near\s+me|vet\s+near\s+me)\b/i
+];
+
+// Forbidden personalized or availability-claiming phrases that MUST NEVER appear in action labels
+const FORBIDDEN_DOCTOR_LABEL_PATTERNS = [
+  /\b(dkt\.?|dk\.?|dr\.?|dokta)\s+[a-z]/i,
+  /\b(wasiliana\s+na\s+dkt|profaili\s+ya|aliyehakikiwa|anayepatikana|yuko\s+available|available\s+now|wa\s+karibu)\b/i,
+  /(\+255|0[67]\d{8})/
 ];
 
 // Emergency veterinary signals (severe distress, collapse, bleeding, sudden mortality)
@@ -291,30 +300,13 @@ export function classifyDoctorIntent(
     livestockType = extractLivestockTypeFromText(farmerPrimaryLivestock) || farmerPrimaryLivestock;
   }
 
-  // Generate safe, context-appropriate Swahili CTA label
-  let label = 'Tafuta Daktari';
+  // V2.1 DIRECTORY_HANDOFF_ONLY: Strictly generic directory labels.
+  // Never name an individual doctor, claim "karibu anayepatikana", or promise availability.
+  let label = 'Tafuta mtaalamu kupitia Daktari Mtaani Kwako';
   if (isEmergency) {
-    label = livestockType
-      ? `Tafuta Daktari wa Dharura (${livestockType})`
-      : 'Tafuta Daktari wa Dharura';
+    label = 'Fungua Daktari Mtaani Kwako (Dharura)';
   } else if (isExplicit) {
-    if (livestockType && targetRegion) {
-      label = `Tafuta Daktari wa ${livestockType} (${targetRegion})`;
-    } else if (livestockType) {
-      label = `Tafuta Daktari wa ${livestockType}`;
-    } else if (targetRegion) {
-      label = `Tafuta Daktari wa Mifugo (${targetRegion})`;
-    } else {
-      label = 'Tafuta Daktari';
-    }
-  } else {
-    if (livestockType) {
-      label = `Tafuta Daktari wa ${livestockType}`;
-    } else if (targetRegion) {
-      label = 'Tafuta Daktari wa Karibu';
-    } else {
-      label = 'Tafuta Daktari';
-    }
+    label = 'Fungua Daktari Mtaani Kwako';
   }
 
   const filters: DoctorSearchFilters = {};
@@ -326,6 +318,7 @@ export function classifyDoctorIntent(
     type: 'FIND_DOCTOR',
     label,
     reason,
+    destination: '/daktari',
     filters
   };
 
@@ -339,7 +332,50 @@ export function classifyDoctorIntent(
 }
 
 /**
- * Strict allowlist validator to prevent arbitrary AI actions from reaching the client
+ * Builds a strictly generic V2.1 DIRECTORY_HANDOFF_ONLY navigation action for Daktari Mtaani Kwako.
+ * Never includes individual professional identifiers, names, phone numbers, or availability promises.
+ */
+export function buildGenericDirectoryAction(params: {
+  reason?: DoctorHandoffReason;
+  isEmergency?: boolean;
+  isExplicitRequest?: boolean;
+  region?: string;
+  livestockType?: string;
+}): AiDoctorAction {
+  const isEmergency = Boolean(params.isEmergency || params.reason === 'EMERGENCY_DETECTED');
+  const reason: DoctorHandoffReason = isEmergency
+    ? 'EMERGENCY_DETECTED'
+    : (params.reason || (params.isExplicitRequest ? 'EXPLICIT_REQUEST' : 'PROFESSIONAL_ASSESSMENT_RECOMMENDED'));
+
+  const label = isEmergency
+    ? 'Fungua Daktari Mtaani Kwako (Dharura)'
+    : params.isExplicitRequest
+      ? 'Fungua Daktari Mtaani Kwako'
+      : 'Tafuta mtaalamu kupitia Daktari Mtaani Kwako';
+
+  const filters: DoctorSearchFilters = {};
+  if (typeof params.region === 'string' && TANZANIA_REGIONS.includes(params.region.trim())) {
+    filters.region = params.region.trim();
+  }
+  if (typeof params.livestockType === 'string' && params.livestockType.trim()) {
+    filters.livestockType = params.livestockType.trim().slice(0, 50);
+  }
+  if (isEmergency) {
+    filters.emergency = true;
+  }
+
+  return {
+    type: 'FIND_DOCTOR',
+    label,
+    reason,
+    destination: '/daktari',
+    filters
+  };
+}
+
+/**
+ * Strict allowlist validator to prevent arbitrary, personalized, or availability-claiming AI actions
+ * from reaching the client. Enforces V2.1 DIRECTORY_HANDOFF_ONLY and destination '/daktari'.
  */
 export function validateAndSanitizeDoctorAction(action: any): AiDoctorAction | null {
   if (!action || typeof action !== 'object') return null;
@@ -360,13 +396,7 @@ export function validateAndSanitizeDoctorAction(action: any): AiDoctorAction | n
     ? action.reason
     : 'PROFESSIONAL_ASSESSMENT_RECOMMENDED';
 
-  // Sanitize label
-  let label = typeof action.label === 'string' ? action.label.trim() : 'Tafuta Daktari';
-  if (label.length === 0 || label.length > 70) {
-    label = 'Tafuta Daktari';
-  }
-
-  // Sanitize filters
+  // Sanitize filters first so we know if emergency applies
   const rawFilters = action.filters && typeof action.filters === 'object' ? action.filters : {};
   const sanitizedFilters: DoctorSearchFilters = {};
 
@@ -393,10 +423,23 @@ export function validateAndSanitizeDoctorAction(action: any): AiDoctorAction | n
     sanitizedFilters.emergency = true;
   }
 
+  const isEmergency = reason === 'EMERGENCY_DETECTED' || sanitizedFilters.emergency === true;
+  const fallbackLabel = isEmergency
+    ? 'Fungua Daktari Mtaani Kwako (Dharura)'
+    : 'Fungua Daktari Mtaani Kwako';
+
+  // Sanitize label: reject empty, overly long, or forbidden personalized/availability labels
+  let label = typeof action.label === 'string' ? action.label.trim() : fallbackLabel;
+  const hasForbiddenLabel = FORBIDDEN_DOCTOR_LABEL_PATTERNS.some((p) => p.test(label));
+  if (label.length === 0 || label.length > 70 || hasForbiddenLabel) {
+    label = fallbackLabel;
+  }
+
   return {
     type: 'FIND_DOCTOR',
     label,
     reason,
+    destination: '/daktari',
     filters: sanitizedFilters
   };
 }

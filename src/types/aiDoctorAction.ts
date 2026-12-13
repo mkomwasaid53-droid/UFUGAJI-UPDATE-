@@ -22,8 +22,9 @@ export interface DoctorSearchFilters {
 
 export interface AiDoctorAction {
   type: 'FIND_DOCTOR';
-  label: string; // e.g. "Tafuta Daktari", "Tafuta Daktari wa Kuku", "Tafuta Daktari wa Karibu", "Tafuta Daktari wa Dharura"
+  label: string; // Generic directory label only, e.g. "Fungua Daktari Mtaani Kwako" or "Fungua Daktari Mtaani Kwako (Dharura)"
   reason: DoctorHandoffReason;
+  destination?: '/daktari';
   filters: DoctorSearchFilters;
 }
 

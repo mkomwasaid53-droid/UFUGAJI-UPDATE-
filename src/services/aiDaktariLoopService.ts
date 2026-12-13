@@ -1,17 +1,16 @@
 /**
- * UFUGAJI UPDATE — V1.5G Daktari Mtaani Kwako Loop Integration Service
- * 
- * Implements the official professional-assistance module integration:
- * AI ↔ My Assistant ↔ Marketplace ecosystem
- * 
- * CORE RULES:
- * 1. AI/My Assistant guides the farmer to professional help; they are NOT the professional assessor.
- * 2. Registration ≠ Verification.
- * 3. Consultation/private medical data MUST NOT automatically flow back into AI context.
- * 4. Fake Doctor Protection: AI must never invent doctor names, qualifications, phone numbers, or locations.
- * 5. Deterministic ranking: AI model does not rank doctors; algorithm determines order.
- * 6. Explicit Contact Gate: AI must not automatically call or message the professional.
- * 7. Signal ≠ Diagnosis: Observations/mortality in My Assistant are signals, not disease diagnoses.
+ * UFUGAJI UPDATE V2.1 — AI–DAKTARI INTEGRATION POLICY (STEP 1: DIRECTORY_HANDOFF_ONLY)
+ *
+ * Implements generic veterinary intent detection and directory handoff guidance.
+ *
+ * CORE POLICY RULES:
+ * 1. AI Assistant MUST NOT search for, select, rank, name, or recommend individual veterinary professionals.
+ * 2. AI NEVER queries `daktariRegistryBackendService.listPublicEligibleProfessionals()` or any legacy/mock vet list.
+ * 3. Daktari Mtaani Kwako (`/daktari`) is the sole source of professional discovery.
+ * 4. AI provides appropriate general livestock guidance, explains when professional assistance may be needed,
+ *    and directs the user to open Daktari Mtaani Kwako to browse professionals independently.
+ * 5. Zero Automatic Contact & Consultation Privacy: AI never calls/messages professionals or shares user data.
+ * 6. Signal ≠ Diagnosis: Observations/mortality in My Assistant are signals, not disease diagnoses.
  */
 
 import {
@@ -23,9 +22,7 @@ import {
   DaktariAIIntelligenceResult,
   DaktariSearchResult
 } from '../types/aiDaktariLoop';
-import { TANZANIA_REGIONS } from '../data/veterinarians';
-import { daktariService } from './daktariService';
-import { ProfessionalProfile } from '../types/daktari';
+import { TANZANIA_REGIONS } from '../data/daktariData';
 
 // Known livestock keywords mapped to normalized groups
 const LIVESTOCK_KEYWORDS: Record<string, string> = {
@@ -89,16 +86,38 @@ const SPECIALTY_KEYWORDS: Record<string, string> = {
   'mastitis': 'Tiba ya Magonjwa'
 };
 
+const DIRECTORY_HANDOFF_SAFETY_NOTICE =
+  'AI haitafuti, haichagui, haipangi wala haipendekezi daktari binafsi. Fungua moduli ya Daktari Mtaani Kwako ili kujitafutia mtaalamu mwenyewe. AI si tabibu na haipigi simu au kutuma WhatsApp kiotomatiki.';
+
+function matchRegionInText(text: string): string | undefined {
+  if (!text) return undefined;
+  const lower = text.toLowerCase();
+  for (const reg of TANZANIA_REGIONS) {
+    const regLower = reg.toLowerCase();
+    if (regLower === 'mara') {
+      if (/\bmkoa\s+wa\s+mara\b/i.test(lower) || /\bmara\s+region\b/i.test(lower)) {
+        return reg;
+      }
+      continue;
+    }
+    const regex = new RegExp(`\\b${regLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+    if (regex.test(lower)) {
+      return reg;
+    }
+  }
+  return undefined;
+}
+
 /**
- * 1. Detect Daktari Search Intent from natural language and context
+ * 1. Detect Daktari Intent from natural language and context.
+ * Used ONLY to detect when to offer general guidance and direct the user to Daktari Mtaani Kwako.
  */
 export function detectDaktariSearchIntent(
   question: string,
   context?: { hasEmergency?: boolean; isExplicitDoctorSearch?: boolean }
 ): DaktariSearchIntent {
-  const q = question.toLowerCase();
+  const q = (question || '').toLowerCase();
 
-  // Check if question asks about non-doctor topic (e.g. buying feeds or selling eggs)
   const isDoctorRelated =
     EXPLICIT_DOCTOR_PATTERNS.some((p) => p.test(q)) ||
     Boolean(context?.isExplicitDoctorSearch);
@@ -106,48 +125,39 @@ export function detectDaktariSearchIntent(
   const isEmergency =
     EMERGENCY_PATTERNS.some((p) => p.test(q)) || Boolean(context?.hasEmergency);
 
-  // If user asks about emergency
-  if (isEmergency && isDoctorRelated) {
+  if (isEmergency) {
     return 'DAKTARI_EMERGENCY';
   }
 
-  if (!isDoctorRelated && !isEmergency) {
+  if (!isDoctorRelated) {
     return 'NO_DAKTARI_INTENT';
   }
 
-  // Check verified only intent
   if (/\b(aliyehakikiwa|verified|mwenye\s+cheti|walioidhinishwa|halali)\b/i.test(q)) {
     return 'DAKTARI_VERIFIED_ONLY';
   }
 
-  // Check nearby intent
   if (/\b(karibu|eneo\s+langu|mtaani\s+kwangu|hapa\s+nilipo|jirani|wilaya\s+yangu)\b/i.test(q)) {
     return 'DAKTARI_NEARBY';
   }
 
-  // Check location intent
-  for (const region of TANZANIA_REGIONS) {
-    if (region !== 'Zote (Tanzania Nzima)' && q.includes(region.toLowerCase())) {
-      return 'DAKTARI_BY_LOCATION';
-    }
+  if (matchRegionInText(q)) {
+    return 'DAKTARI_BY_LOCATION';
   }
 
-  // Check specialty intent
   for (const specKey of Object.keys(SPECIALTY_KEYWORDS)) {
     if (q.includes(specKey)) {
       return 'DAKTARI_BY_SPECIALTY';
     }
   }
 
-  // Check livestock intent
   for (const liveKey of Object.keys(LIVESTOCK_KEYWORDS)) {
     if (q.includes(liveKey)) {
       return 'DAKTARI_BY_LIVESTOCK';
     }
   }
 
-  // Check specific doctor profile lookup (e.g. "Dkt. Baraka yupo?")
-  if (/\b(dkt\.|dokta|daktari)\s+[a-z]+/i.test(q)) {
+  if (/\b(dkt\.|dokta|daktari)\s+(?!(wa|wetu|wangu|yoyote|mzuri|bora|mtaani|hapa|sasa)\b)[a-z]+/i.test(q)) {
     return 'DAKTARI_PROFILE';
   }
 
@@ -163,9 +173,9 @@ export function detectDaktariSearchIntent(
 }
 
 /**
- * 2. Build Structured Daktari Query
- * Strictly extracts only what the user supplied or trusted context verifies.
- * Never invents location or constraints.
+ * 2. Build Structured Daktari Handoff Metadata.
+ * Strictly extracts only user-supplied or trusted context metadata for generic directory handoff.
+ * Never resolves or queries individual doctors.
  */
 export function buildDaktariQuery(
   question: string,
@@ -176,7 +186,7 @@ export function buildDaktariQuery(
     forceVerifiedOnly?: boolean;
   }
 ): DaktariQuery {
-  const q = question.toLowerCase();
+  const q = (question || '').toLowerCase();
   const intent = detectDaktariSearchIntent(question, {
     hasEmergency: context?.hasEmergency
   });
@@ -198,25 +208,11 @@ export function buildDaktariQuery(
     }
   }
 
-  // Extract region safely
-  let region: string | undefined;
-  for (const reg of TANZANIA_REGIONS) {
-    if (reg !== 'Zote (Tanzania Nzima)' && q.includes(reg.toLowerCase())) {
-      region = reg;
-      break;
-    }
-  }
+  let region = matchRegionInText(q);
   if (!region && context?.farmerLocation) {
-    const loc = context.farmerLocation.trim();
-    for (const reg of TANZANIA_REGIONS) {
-      if (reg !== 'Zote (Tanzania Nzima)' && loc.toLowerCase().includes(reg.toLowerCase())) {
-        region = reg;
-        break;
-      }
-    }
+    region = matchRegionInText(context.farmerLocation.trim());
   }
 
-  // Extract specialty
   let specialty: string | undefined;
   for (const [key, val] of Object.entries(SPECIALTY_KEYWORDS)) {
     if (q.includes(key)) {
@@ -225,32 +221,19 @@ export function buildDaktariQuery(
     }
   }
 
-  // Check emergency
   const isEmergency =
     intent === 'DAKTARI_EMERGENCY' ||
     EMERGENCY_PATTERNS.some((p) => p.test(q)) ||
     Boolean(context?.hasEmergency);
 
-  // Check nearby
   const isNearby =
     intent === 'DAKTARI_NEARBY' ||
     /\b(karibu|eneo\s+langu|mtaani\s+kwangu|jirani)\b/i.test(q);
 
-  // Check verification preference
   const verificationPreference =
     intent === 'DAKTARI_VERIFIED_ONLY' ||
     Boolean(context?.forceVerifiedOnly) ||
     /\b(aliyehakikiwa|verified|halali)\b/i.test(q);
-
-  // Specific doctor name lookup if present
-  let specificDoctorName: string | undefined;
-  const docMatch = q.match(/\b(?:dkt\.|dokta|daktari)\s+([a-z]+(?:\s+[a-z]+)?)/i);
-  if (docMatch && docMatch[1]) {
-    const candidate = docMatch[1].trim();
-    if (!['wa', 'ya', 'za', 'mifugo', 'kuku', 'ngombe'].includes(candidate.toLowerCase())) {
-      specificDoctorName = candidate;
-    }
-  }
 
   return {
     intent,
@@ -259,306 +242,42 @@ export function buildDaktariQuery(
     region,
     nearby: isNearby,
     emergency: isEmergency,
-    verificationPreference,
-    specificDoctorName
+    verificationPreference
   };
 }
 
 /**
- * Maps any profile verification status to the authoritative status enum.
- * STRICT RULE: Registration ≠ Verification.
+ * 3. Build Generic Swahili Guidance Directing the User to Daktari Mtaani Kwako.
+ * Never mentions individual doctor names, phone numbers, WhatsApp, addresses, or registry counts.
  */
-export function getDaktariVerificationStatus(profile: any): AuthoritativeDoctorVerificationStatus {
-  if (!profile) return 'UNAVAILABLE';
+export function buildDaktariDirectoryGuidanceSwahili(query: DaktariQuery): string {
+  const contextParts: string[] = [];
+  if (query.livestockType) {
+    contextParts.push(`mifugo ya ${query.livestockType}`);
+  }
+  if (query.region) {
+    contextParts.push(`eneo la ${query.region}`);
+  }
+  const contextSuffix = contextParts.length > 0 ? ` (${contextParts.join(', ')})` : '';
 
-  if (profile.registrationStatus === 'suspended' || profile.status === 'suspended') {
-    return 'SUSPENDED';
+  if (query.emergency) {
+    return (
+      `Hali hii inaweza kuhitaji msaada wa haraka wa daktari wa mifugo${contextSuffix}. ` +
+      `AI haitafuti, haichagui wala haipendekezi daktari binafsi. ` +
+      `Tafadhali fungua moduli ya **Daktari Mtaani Kwako** ili kuvinjari na kuchagua mtaalamu wa mifugo mwenyewe, ` +
+      `au wasiliana mara moja na kituo cha huduma za mifugo kilicho karibu nawe.`
+    );
   }
 
-  if (profile.verificationStatus === 'rejected') {
-    return 'REJECTED';
-  }
-
-  // Authoritative verified check
-  if (
-    profile.verificationStatus === 'verified' ||
-    profile.isVerified === true ||
-    profile.verified === true
-  ) {
-    return 'VERIFIED';
-  }
-
-  if (
-    profile.verificationStatus === 'pending' ||
-    profile.verificationStatus === 'submitted' ||
-    profile.verificationStatus === 'in_review'
-  ) {
-    return 'PENDING_VERIFICATION';
-  }
-
-  // Default to registered (unverified)
-  return 'REGISTERED';
+  return (
+    `Ugunduzi wa madaktari na wataalamu wa mifugo unapatikana pekee ndani ya moduli ya **Daktari Mtaani Kwako**${contextSuffix}. ` +
+    `AI haitafuti, haichagui, haipangi wala haipendekezi mtaalamu binafsi au daktari wa karibu. ` +
+    `Tafadhali fungua ukurasa wa **Daktari Mtaani Kwako** ili kuvinjari orodha rasmi ya wataalamu wanaostahili na kuwasiliana na utakayemchagua mwenyewe.`
+  );
 }
 
 /**
- * Convert raw Firestore ProfessionalProfile or initial seed Veterinarian to DaktariContextProfile
- */
-export function normalizeToDaktariContextProfile(raw: any): DaktariContextProfile {
-  if (!raw || typeof raw !== 'object') {
-    return {
-      profileId: 'unknown-vet',
-      fullName: 'Mtaalamu wa Mifugo',
-      professionalTitle: 'Daktari wa Mifugo',
-      professionalType: 'Veterinary Surgeon',
-      specialty: 'Afya ya Mifugo',
-      livestockTypes: [],
-      services: ['Ushauri wa Kitaalamu', 'Uchunguzi Shambani'],
-      region: 'Tanzania',
-      district: '',
-      area: '',
-      verificationStatus: 'REGISTERED',
-      availability: 'busy',
-      emergencyAvailability: false,
-      profileCompleteness: 0,
-      isStaleAvailability: false
-    };
-  }
-
-  const verificationStatus = getDaktariVerificationStatus(raw);
-
-  // Compute profile completeness
-  let score = 30;
-  if (raw.fullName || raw.name) score += 15;
-  if (raw.phone) score += 15;
-  if (raw.region) score += 10;
-  if (raw.district) score += 10;
-  if (raw.bio) score += 10;
-  if (raw.specialties?.length || raw.livestockSpecialties?.length || raw.livestockTypes?.length) score += 10;
-
-  const livestockTypes: string[] = Array.isArray(raw.livestockTypes)
-    ? raw.livestockTypes
-    : Array.isArray(raw.livestockSpecialties)
-    ? raw.livestockSpecialties
-    : Array.isArray(raw.specialties)
-    ? raw.specialties
-    : Array.isArray(raw.specialization)
-    ? raw.specialization
-    : typeof raw.specialization === 'string' && raw.specialization.trim()
-    ? [raw.specialization.trim()]
-    : [];
-
-  const services: string[] = Array.isArray(raw.services)
-    ? raw.services
-    : Array.isArray(raw.serviceOptions)
-    ? raw.serviceOptions
-    : ['Ushauri wa Kitaalamu', 'Uchunguzi Shambani'];
-
-  return {
-    profileId: raw.uid || raw.id || 'unknown-vet',
-    fullName: raw.fullName || raw.name || 'Mtaalamu wa Mifugo',
-    professionalTitle: raw.professionalTitle || raw.title || raw.specialization || 'Daktari wa Mifugo',
-    professionalType: raw.professionalType || (raw.title?.includes?.('Afisa') ? 'Livestock Officer' : 'Veterinary Surgeon'),
-    specialty: livestockTypes[0] || (typeof raw.specialization === 'string' ? raw.specialization : 'Afya ya Mifugo'),
-    livestockTypes: Array.isArray(livestockTypes) ? livestockTypes : [],
-    services: Array.isArray(services) ? services : [],
-    region: raw.region || 'Tanzania',
-    district: raw.district || '',
-    area: raw.wardOrArea || raw.ward || raw.location || '',
-    phone: raw.phone || undefined,
-    whatsapp: raw.whatsapp || raw.phone || undefined,
-    verificationStatus,
-    availability: raw.availabilityStatus || (raw.isAvailable ? 'available' : 'busy'),
-    emergencyAvailability: Boolean(raw.emergencyAvailable ?? raw.isEmergencyAvailable),
-    profileCompleteness: Math.min(score, 100),
-    bio: raw.bio || undefined,
-    isStaleAvailability: false
-  };
-}
-
-/**
- * 3. Fetch Authoritative Registered Daktari Profiles
- * Sources from Firestore professionals collection or authoritative seed veterinarians.
- */
-export async function getAuthoritativeDaktariProfiles(): Promise<DaktariContextProfile[]> {
-  try {
-    // Attempt Firestore retrieval through daktariService
-    const liveDoctors = await daktariService.getDoctors();
-    if (liveDoctors && liveDoctors.length > 0) {
-      return liveDoctors.map(normalizeToDaktariContextProfile);
-    }
-  } catch (err) {
-    console.warn('[DaktariLoopService] Firestore lookup failed or empty:', err);
-  }
-
-  // Strict Ufugaji Update Registry: return empty if no real professionals registered
-  return [];
-}
-
-/**
- * 4. Deterministic Ranking of Daktari Profiles (Section 9)
- * Priority:
- * 1. Relevant specialty (+50)
- * 2. Relevant livestock type (+40)
- * 3. Verified status (+30 for VERIFIED, +10 for REGISTERED, -100 for SUSPENDED/REJECTED)
- * 4. Location relevance (+25 for district, +15 for region)
- * 5. Service relevance (+10)
- * 6. Availability (+5)
- * 7. Emergency availability (+35 when emergency requested)
- * 8. Profile completeness (+0 to +5)
- * Do NOT allow Gemini to decide ranking.
- */
-export function rankDaktariResults(
-  results: DaktariContextProfile[],
-  query: DaktariQuery
-): DaktariContextProfile[] {
-  const scored = results.map((profile) => {
-    let score = 0;
-
-    // Filter out suspended or rejected profiles completely
-    if (profile.verificationStatus === 'SUSPENDED' || profile.verificationStatus === 'REJECTED') {
-      return { profile, score: -9999 };
-    }
-
-    // 1. Specialty match
-    if (query.specialty) {
-      const matchSpec = (Array.isArray(profile.services) && profile.services.some((s) =>
-        s && s.toLowerCase().includes(query.specialty!.toLowerCase())
-      )) || (profile.bio && profile.bio.toLowerCase().includes(query.specialty!.toLowerCase()));
-      if (matchSpec) score += 50;
-    }
-
-    // 2. Livestock type match
-    if (query.livestockType && Array.isArray(profile.livestockTypes)) {
-      const matchLivestock = profile.livestockTypes.some((l) =>
-        l && (
-          l.toLowerCase().includes(query.livestockType!.toLowerCase()) ||
-          query.livestockType!.toLowerCase().includes(l.toLowerCase())
-        )
-      );
-      if (matchLivestock) score += 40;
-    }
-
-    // 3. Verified status (Registration ≠ Verification: Verified profiles get higher trust rank)
-    if (profile.verificationStatus === 'VERIFIED') {
-      score += 30;
-    } else if (profile.verificationStatus === 'REGISTERED') {
-      score += 10;
-    }
-
-    // 4. Location relevance
-    if (query.region && profile.region && profile.region.toLowerCase().includes(query.region.toLowerCase())) {
-      score += 15;
-      if (query.district && profile.district && profile.district.toLowerCase().includes(query.district.toLowerCase())) {
-        score += 25; // Exact district bonus
-      }
-    }
-
-    // 5. Emergency availability bonus if requested
-    if (query.emergency) {
-      if (profile.emergencyAvailability) {
-        score += 35;
-      } else {
-        score -= 20; // Penalize non-emergency doctors during emergencies
-      }
-    }
-
-    // 6. Availability
-    if (profile.availability === 'available') {
-      score += 5;
-    }
-
-    // 7. Profile completeness tiebreaker (0 to 5 pts)
-    score += Math.round((profile.profileCompleteness || 0) / 20);
-
-    // 8. Specific doctor name search
-    if (query.specificDoctorName && profile.fullName) {
-      if (profile.fullName.toLowerCase().includes(query.specificDoctorName.toLowerCase())) {
-        score += 200; // Exact doctor name match takes top priority
-      }
-    }
-
-    return { profile, score };
-  });
-
-  // Filter out any suspended or rejected
-  return scored
-    .filter((s) => s.score > -100)
-    .sort((a, b) => b.score - a.score)
-    .map((s) => s.profile);
-}
-
-/**
- * 5. Search Daktari Professionals
- */
-export async function searchDaktariProfessionals(
-  query: DaktariQuery,
-  customProfiles?: any[]
-): Promise<DaktariSearchResult> {
-  try {
-    const allProfiles: DaktariContextProfile[] = (Array.isArray(customProfiles) && customProfiles.length > 0)
-      ? customProfiles.map(normalizeToDaktariContextProfile)
-      : (await getAuthoritativeDaktariProfiles());
-
-    // Basic pre-filtering
-    let filtered = allProfiles.filter((p) => {
-      // Exclude suspended
-      if (p.verificationStatus === 'SUSPENDED' || p.verificationStatus === 'REJECTED') {
-        return false;
-      }
-
-      // If user strictly requested verified only
-      if (query.verificationPreference && p.verificationStatus !== 'VERIFIED') {
-        return false;
-      }
-
-      // If user strictly asked for a specific region
-      if (query.region && !p.region.toLowerCase().includes(query.region.toLowerCase())) {
-        // If region is strict, only match if same region or nearby
-        return false;
-      }
-
-      // If emergency required, prioritize but do not strictly eliminate if total is small
-      return true;
-    });
-
-    // If filtered is empty because of region, try all available regions if not strictly forbidden
-    if (filtered.length === 0 && !query.region) {
-      filtered = allProfiles.filter(
-        (p) => p.verificationStatus !== 'SUSPENDED' && p.verificationStatus !== 'REJECTED'
-      );
-    }
-
-    if (filtered.length === 0) {
-      return {
-        status: 'NO_RESULT',
-        results: [],
-        totalMatched: 0,
-        query
-      };
-    }
-
-    // Deterministic ranking
-    const ranked = rankDaktariResults(filtered, query);
-
-    return {
-      status: 'FOUND',
-      results: ranked,
-      totalMatched: ranked.length,
-      query
-    };
-  } catch (err) {
-    console.error('[DaktariLoopService] Search failed:', err);
-    return {
-      status: 'RETRIEVAL_ERROR',
-      results: [],
-      totalMatched: 0,
-      query
-    };
-  }
-}
-
-/**
- * 6. Build Daktari Handoff Model (Section 39)
+ * 4. Build Daktari Handoff Model (DIRECTORY_HANDOFF_ONLY).
  * Explicitly guards:
  * OBSERVATION ≠ DIAGNOSIS
  * HISTORY ≠ DIAGNOSIS
@@ -571,8 +290,9 @@ export function buildDaktariHandoff(params: {
   location?: string;
   urgency?: 'ROUTINE' | 'ADVISORY' | 'URGENT' | 'EMERGENCY';
 }): DaktariHandoff {
-  const urgency = params.urgency || (params.signalType === 'EMERGENCY_DETECTED' ? 'EMERGENCY' : 'ADVISORY');
-  
+  const urgency =
+    params.urgency || (params.signalType === 'EMERGENCY_DETECTED' ? 'EMERGENCY' : 'ADVISORY');
+
   let suggestedAction: DaktariHandoff['suggestedAction'] = 'PROFESSIONAL_ASSESSMENT';
   if (urgency === 'EMERGENCY') {
     suggestedAction = 'EMERGENCY_CARE';
@@ -580,32 +300,31 @@ export function buildDaktariHandoff(params: {
     suggestedAction = 'CONSULTATION_SEARCH';
   }
 
-  // Safe Swahili explanatory note that NEVER claims a disease diagnosis
   let note = '';
   switch (params.signalType) {
     case 'MORTALITY_PATTERN':
       note =
-        'Kuna kumbukumbu za vifo kwenye historia ya mifugo yako. Historia hiyo pekee haiwezi kuthibitisha chanzo wala ugonjwa; inashauriwa kupata tathmini ya daktari wa mifugo.';
+        'Kuna kumbukumbu za vifo kwenye historia ya mifugo yako. Historia hiyo pekee haiwezi kuthibitisha chanzo wala ugonjwa; fungua Daktari Mtaani Kwako ili kupata mtaalamu wa kufanya tathmini.';
       break;
     case 'TREATMENT_ACTIVITY':
       note =
-        'Kuna kumbukumbu za matibabu yaliyofanyika awali. Daktari anaweza kusaidia kutathmini ufanisi na ratiba sahihi ya ufuatiliaji.';
+        'Kuna kumbukumbu za matibabu yaliyofanyika awali. Fungua Daktari Mtaani Kwako ili kuwasiliana na mtaalamu atakayekusaidia kutathmini ufuatiliaji sahihi.';
       break;
     case 'VACCINATION_ACTIVITY':
       note =
-        'Kuna taarifa za chanjo shambani. Ushauri wa daktari unasaidia kuhakikisha kinga kamili kulingana na msimu na eneo lako.';
+        'Kuna taarifa za chanjo shambani. Fungua Daktari Mtaani Kwako ili kupata mtaalamu wa kukushauri ratiba sahihi ya kinga kulingana na msimu na eneo lako.';
       break;
     case 'EMERGENCY_DETECTED':
       note =
-        'Mwenendo unaonyesha dharura inayohitaji msaada wa haraka wa daktari wa mifugo shambani kwako.';
+        'Mwenendo unaonyesha hali inayoweza kuwa ya dharura. Fungua Daktari Mtaani Kwako mara moja ili kujitafutia mtaalamu wa mifugo au fika kituo cha mifugo kilicho karibu.';
       break;
     case 'INSUFFICIENT_VISUAL_EVIDENCE':
       note =
-        'Picha au video inaonyesha dalili za jumla zisizoweza kuthibitisha utambuzi wa ugonjwa. Ukaguzi wa daktari wa mifugo ni muhimu.';
+        'Picha au video inaonyesha dalili za jumla zisizoweza kuthibitisha utambuzi wa ugonjwa. Fungua Daktari Mtaani Kwako ili kupata mtaalamu wa kufanya uchunguzi wa kimwili.';
       break;
     default:
       note =
-        'Ushauri wa mtaalamu wa mifugo aliyesajiliwa utakusaidia kufanya uamuzi salama wa kiafya kwa mifugo yako.';
+        'Fungua moduli ya Daktari Mtaani Kwako ili kuvinjari na kuchagua mtaalamu wa mifugo mwenyewe kwa uamuzi salama wa kiafya.';
       break;
   }
 
@@ -617,175 +336,23 @@ export function buildDaktariHandoff(params: {
     location: params.location,
     urgency,
     suggestedAction,
-    explanatoryNoteSwahili: note
+    explanatoryNoteSwahili: note,
+    directoryRoute: '/daktari'
   };
 }
 
 /**
- * 7. Build Daktari AI Intelligence Result for AI Context & Safe Observability
+ * 5. Build Generic Daktari Directory Handoff Result for AI Context Orchestrator.
+ * Strictly decoupled from the professional registry:
+ * - Never calls `daktariRegistryBackendService.listPublicEligibleProfessionals()`.
+ * - Never returns individual professionals (`results: []`, `totalMatched: 0`, `topRecommendation: undefined`).
  */
-export async function getDaktariIntelligenceForAI(params: {
+export function buildDaktariDirectoryHandoffForAI(params: {
   question: string;
   farmerLocation?: string;
   farmerPrimaryLivestock?: string;
   hasEmergency?: boolean;
   hasMediaWithDistress?: boolean;
-  existingProfiles?: DaktariContextProfile[];
-}): Promise<DaktariAIIntelligenceResult> {
-  const query = buildDaktariQuery(params.question, {
-    farmerLocation: params.farmerLocation,
-    farmerPrimaryLivestock: params.farmerPrimaryLivestock,
-    hasEmergency: params.hasEmergency
-  });
-
-  const isDetected = query.intent !== 'NO_DAKTARI_INTENT';
-
-  if (!isDetected) {
-    return {
-      detected: false,
-      intent: 'NO_DAKTARI_INTENT',
-      query,
-      status: 'NO_RESULT',
-      totalMatched: 0,
-      results: [],
-      deterministicExplanationSwahili: '',
-      safetyNotice: 'AI haipigi simu wala kuanzisha mawasiliano kiotomatiki bila idhini ya mfugaji.',
-      authorityLevel: 'LEVEL_1_AUTHORITATIVE',
-      consultationPrivacyConfirmed: true
-    };
-  }
-
-  const searchOutcome = await searchDaktariProfessionals(query, params.existingProfiles);
-
-  const topRec = searchOutcome.results[0];
-
-  // Build Handoff if appropriate
-  let handoff: DaktariHandoff | undefined;
-  if (query.emergency) {
-    handoff = buildDaktariHandoff({
-      source: 'AI_CONVERSATION',
-      signalType: 'EMERGENCY_DETECTED',
-      livestockType: query.livestockType,
-      location: query.region,
-      urgency: 'EMERGENCY'
-    });
-  } else if (params.hasMediaWithDistress) {
-    handoff = buildDaktariHandoff({
-      source: 'VISUAL_MEDIA',
-      signalType: 'INSUFFICIENT_VISUAL_EVIDENCE',
-      livestockType: query.livestockType,
-      location: query.region,
-      urgency: 'ADVISORY'
-    });
-  } else if (isDetected) {
-    handoff = buildDaktariHandoff({
-      source: 'AI_CONVERSATION',
-      signalType: 'EXPLICIT_REQUEST',
-      livestockType: query.livestockType,
-      location: query.region,
-      urgency: 'ROUTINE'
-    });
-  }
-
-  // Construct deterministic explanation in Swahili (No hallucinations!)
-  let explanation = '';
-  if (searchOutcome.status === 'NO_RESULT' || searchOutcome.results.length === 0) {
-    const locPart = query.region ? ` katika eneo la ${query.region}` : '';
-    const livePart = query.livestockType ? ` kwa mifugo ya ${query.livestockType}` : '';
-    explanation = `Kwasasa hakuna daktari au mtaalamu wa mifugo aliyesajiliwa kwenye mfumo wa Ufugaji Update${locPart}${livePart}. Wakati wataalamu zaidi wakiendelea kujiunga na kusajiliwa kwenye Ufugaji Update, tafadhali wasiliana na Afisa Ugani wa kata au wilaya yako, au tembelea kituo cha mifugo kilicho karibu nawe kwa msaada wa haraka.`;
-  } else if (searchOutcome.status === 'RETRIEVAL_ERROR') {
-    explanation = 'Taarifa za Daktari Mtaani Kwako hazijaweza kupatikana kwa sasa kutokana na hitilafu ya mtandao.';
-  } else {
-    const count = searchOutcome.results.length;
-    const top = searchOutcome.results[0];
-    const verifText = top.verificationStatus === 'VERIFIED' ? ' (Aliyehakikiwa rasmi)' : ' (Amesajiliwa)';
-    explanation = `Nimepata wataalamu ${count} wa mifugo waliosajiliwa kwenye Daktari Mtaani Kwako. Mtaalamu anayependekezwa ni ${top.fullName}${verifText}, ${top.professionalTitle} eneo la ${top.district || top.region}.`;
-  }
-
-  return {
-    detected: true,
-    intent: query.intent,
-    query,
-    status: searchOutcome.status,
-    totalMatched: searchOutcome.totalMatched,
-    results: searchOutcome.results.slice(0, 5), // Keep top 5 to respect token budget
-    topRecommendation: topRec,
-    handoff,
-    deterministicExplanationSwahili: explanation,
-    safetyNotice:
-      'AI inakusaidia kuelewa na kupata wataalamu wa mifugo waliosajiliwa. AI si tabibu na haipigi simu au kutuma WhatsApp kiotomatiki.',
-    authorityLevel: 'LEVEL_1_AUTHORITATIVE',
-    consultationPrivacyConfirmed: true
-  };
-}
-
-/**
- * Synchronous search for immediate orchestrator bundling
- */
-export function searchDaktariProfessionalsSync(
-  query: DaktariQuery,
-  customProfiles?: any[]
-): DaktariSearchResult {
-  const allProfiles: DaktariContextProfile[] = (Array.isArray(customProfiles) && customProfiles.length > 0)
-    ? customProfiles.map(normalizeToDaktariContextProfile)
-    : [];
-
-  if (allProfiles.length === 0) {
-    return {
-      status: 'NO_RESULT',
-      results: [],
-      totalMatched: 0,
-      query
-    };
-  }
-
-  let filtered = allProfiles.filter((p) => {
-    if (p.verificationStatus === 'SUSPENDED' || p.verificationStatus === 'REJECTED') {
-      return false;
-    }
-    if (query.verificationPreference && p.verificationStatus !== 'VERIFIED') {
-      return false;
-    }
-    if (query.region && p.region && !p.region.toLowerCase().includes(query.region.toLowerCase())) {
-      return false;
-    }
-    return true;
-  });
-
-  if (filtered.length === 0 && !query.region) {
-    filtered = allProfiles.filter(
-      (p) => p.verificationStatus !== 'SUSPENDED' && p.verificationStatus !== 'REJECTED'
-    );
-  }
-
-  if (filtered.length === 0) {
-    return {
-      status: 'NO_RESULT',
-      results: [],
-      totalMatched: 0,
-      query
-    };
-  }
-
-  const ranked = rankDaktariResults(filtered, query);
-  return {
-    status: 'FOUND',
-    results: ranked,
-    totalMatched: ranked.length,
-    query
-  };
-}
-
-/**
- * Synchronous Daktari Intelligence builder for aiContextOrchestrator
- */
-export function getDaktariIntelligenceForAISync(params: {
-  question: string;
-  farmerLocation?: string;
-  farmerPrimaryLivestock?: string;
-  hasEmergency?: boolean;
-  hasMediaWithDistress?: boolean;
-  existingProfiles?: DaktariContextProfile[];
 }): DaktariAIIntelligenceResult {
   const query = buildDaktariQuery(params.question, {
     farmerLocation: params.farmerLocation,
@@ -801,19 +368,19 @@ export function getDaktariIntelligenceForAISync(params: {
       intent: 'NO_DAKTARI_INTENT',
       query,
       status: 'NO_RESULT',
+      policyMode: 'DIRECTORY_HANDOFF_ONLY',
+      directoryRoute: '/daktari',
       totalMatched: 0,
       results: [],
+      topRecommendation: undefined,
       deterministicExplanationSwahili: '',
-      safetyNotice: 'AI haipigi simu wala kuanzisha mawasiliano kiotomatiki bila idhini ya mfugaji.',
+      safetyNotice: DIRECTORY_HANDOFF_SAFETY_NOTICE,
       authorityLevel: 'LEVEL_1_AUTHORITATIVE',
       consultationPrivacyConfirmed: true
     };
   }
 
-  const searchOutcome = searchDaktariProfessionalsSync(query, params.existingProfiles);
-  const topRec = searchOutcome.results[0];
-
-  let handoff: DaktariHandoff | undefined;
+  let handoff: DaktariHandoff;
   if (query.emergency) {
     handoff = buildDaktariHandoff({
       source: 'AI_CONVERSATION',
@@ -830,7 +397,7 @@ export function getDaktariIntelligenceForAISync(params: {
       location: query.region,
       urgency: 'ADVISORY'
     });
-  } else if (isDetected) {
+  } else {
     handoff = buildDaktariHandoff({
       source: 'AI_CONVERSATION',
       signalType: 'EXPLICIT_REQUEST',
@@ -840,31 +407,201 @@ export function getDaktariIntelligenceForAISync(params: {
     });
   }
 
-  let explanation = '';
-  if (searchOutcome.status === 'NO_RESULT' || searchOutcome.results.length === 0) {
-    const locPart = query.region ? ` katika eneo la ${query.region}` : '';
-    const livePart = query.livestockType ? ` kwa mifugo ya ${query.livestockType}` : '';
-    explanation = `Kwasasa hakuna daktari au mtaalamu wa mifugo aliyesajiliwa kwenye mfumo wa Ufugaji Update${locPart}${livePart}. Wakati wataalamu zaidi wakiendelea kujiunga na kusajiliwa kwenye Ufugaji Update, tafadhali wasiliana na Afisa Ugani wa kata au wilaya yako, au tembelea kituo cha mifugo kilicho karibu nawe kwa msaada wa haraka.`;
-  } else {
-    const count = searchOutcome.results.length;
-    const top = searchOutcome.results[0];
-    const verifText = top.verificationStatus === 'VERIFIED' ? ' (Aliyehakikiwa rasmi)' : ' (Amesajiliwa)';
-    explanation = `Nimepata wataalamu ${count} wa mifugo waliosajiliwa kwenye Daktari Mtaani Kwako. Mtaalamu anayependekezwa ni ${top.fullName}${verifText}, ${top.professionalTitle} eneo la ${top.district || top.region}.`;
-  }
-
   return {
     detected: true,
     intent: query.intent,
     query,
-    status: searchOutcome.status,
-    totalMatched: searchOutcome.totalMatched,
-    results: searchOutcome.results.slice(0, 5),
-    topRecommendation: topRec,
+    status: 'DIRECTORY_HANDOFF_ONLY',
+    policyMode: 'DIRECTORY_HANDOFF_ONLY',
+    directoryRoute: '/daktari',
+    totalMatched: 0,
+    results: [],
+    topRecommendation: undefined,
     handoff,
-    deterministicExplanationSwahili: explanation,
-    safetyNotice:
-      'AI inakusaidia kuelewa na kupata wataalamu wa mifugo waliosajiliwa. AI si tabibu na haipigi simu au kutuma WhatsApp kiotomatiki.',
+    deterministicExplanationSwahili: buildDaktariDirectoryGuidanceSwahili(query),
+    safetyNotice: DIRECTORY_HANDOFF_SAFETY_NOTICE,
     authorityLevel: 'LEVEL_1_AUTHORITATIVE',
     consultationPrivacyConfirmed: true
   };
+}
+
+// ============================================================================
+// DEPRECATED BACKWARD-COMPATIBILITY EXPORTS (ZERO REGISTRY RETRIEVAL)
+// Retained temporarily so legacy modules and unrelated test imports do not break.
+// Every function below is strictly decoupled from the professional registry.
+// ============================================================================
+
+/**
+ * @deprecated V2.1 AI–Daktari Policy: AI must not inspect or claim individual professional verification status.
+ * Retained only for backward-compatible exports; never trusts legacy booleans.
+ */
+export function getDaktariVerificationStatus(profile: any): AuthoritativeDoctorVerificationStatus {
+  if (!profile || typeof profile !== 'object') return 'UNAVAILABLE';
+
+  const regStatus = String(profile.registrationStatus || profile.status || '').toUpperCase();
+  if (regStatus === 'SUSPENDED') return 'SUSPENDED';
+  if (regStatus === 'ARCHIVED') return 'UNAVAILABLE';
+
+  const verStatus = String(profile.verificationStatus || '').toUpperCase();
+  if (verStatus === 'REJECTED') return 'REJECTED';
+  if (verStatus === 'SUSPENDED') return 'SUSPENDED';
+
+  const canonicalVerStatus = String(
+    profile.registryVerificationStatus || profile.verificationStatus || ''
+  );
+  const canonicalRegStatus = String(
+    profile.registryRegistrationStatus || profile.registrationStatus || ''
+  );
+
+  if (
+    canonicalVerStatus === 'VERIFIED' &&
+    canonicalRegStatus === 'ACTIVE' &&
+    profile.verificationEvidenceStatus === 'ACCEPTED' &&
+    profile.platformSubscriptionStatus === 'ACTIVE' &&
+    Boolean(profile.verificationAuthority) &&
+    Boolean(profile.authorityRegistrationNumber) &&
+    Boolean(profile.verifiedByAdminUid) &&
+    profile.recordClassification === 'STANDARD_REGISTRY' &&
+    profile.isRestricted !== true &&
+    profile.isDemoRecord !== true
+  ) {
+    return 'VERIFIED';
+  }
+
+  if (
+    verStatus === 'PENDING_REVIEW' ||
+    verStatus === 'PENDING' ||
+    verStatus === 'SUBMITTED' ||
+    verStatus === 'IN_REVIEW'
+  ) {
+    return 'PENDING_VERIFICATION';
+  }
+
+  return 'REGISTERED';
+}
+
+/**
+ * @deprecated V2.1 AI–Daktari Policy: AI must never ingest or normalize individual professional profiles.
+ * Retained temporarily for export compatibility only.
+ */
+export function normalizeToDaktariContextProfile(_raw: unknown): DaktariContextProfile {
+  return {
+    profileId: 'directory-handoff-only',
+    fullName: 'Daktari Mtaani Kwako',
+    professionalTitle: 'Moduli ya Ugunduzi wa Wataalamu',
+    professionalType: 'Directory',
+    specialty: 'Afya ya Mifugo',
+    livestockTypes: [],
+    services: [],
+    region: '',
+    district: '',
+    area: '',
+    verificationStatus: 'UNAVAILABLE',
+    availability: 'busy',
+    emergencyAvailability: false,
+    profileCompleteness: 0,
+    isStaleAvailability: false
+  };
+}
+
+/**
+ * @deprecated V2.1 AI–Daktari Policy: AI no longer retrieves professionals from the registry.
+ * Always returns an empty array `[]`.
+ */
+export function getAuthoritativeDaktariProfilesSync(_referenceTime?: Date): DaktariContextProfile[] {
+  return [];
+}
+
+/**
+ * @deprecated V2.1 AI–Daktari Policy: AI no longer retrieves professionals from the registry.
+ * Always returns an empty array `[]`.
+ */
+export async function getAuthoritativeDaktariProfiles(_referenceTime?: Date): Promise<DaktariContextProfile[]> {
+  return [];
+}
+
+/**
+ * @deprecated V2.1 AI–Daktari Policy: AI no longer ranks individual veterinary professionals.
+ * Always returns an empty array `[]`.
+ */
+export function rankDaktariResults(
+  _results: DaktariContextProfile[],
+  _query: DaktariQuery
+): DaktariContextProfile[] {
+  return [];
+}
+
+/**
+ * @deprecated V2.1 AI–Daktari Policy: AI no longer searches the professional registry.
+ * Always returns `{ status: 'DIRECTORY_HANDOFF_ONLY', results: [], totalMatched: 0, query }`.
+ */
+export function searchDaktariProfessionalsSync(
+  query: DaktariQuery,
+  _ignoredCustomProfiles?: any[],
+  _referenceTime?: Date
+): DaktariSearchResult {
+  return {
+    status: 'DIRECTORY_HANDOFF_ONLY',
+    results: [],
+    totalMatched: 0,
+    query
+  };
+}
+
+/**
+ * @deprecated V2.1 AI–Daktari Policy: AI no longer searches the professional registry.
+ * Always returns `{ status: 'DIRECTORY_HANDOFF_ONLY', results: [], totalMatched: 0, query }`.
+ */
+export async function searchDaktariProfessionals(
+  query: DaktariQuery,
+  _ignoredCustomProfiles?: any[],
+  _referenceTime?: Date
+): Promise<DaktariSearchResult> {
+  return searchDaktariProfessionalsSync(query);
+}
+
+/**
+ * @deprecated V2.1 AI–Daktari Policy: Replaced by `buildDaktariDirectoryHandoffForAI()`.
+ * Ignores `existingProfiles` and never queries the professional registry.
+ */
+export function getDaktariIntelligenceForAISync(params: {
+  question: string;
+  farmerLocation?: string;
+  farmerPrimaryLivestock?: string;
+  hasEmergency?: boolean;
+  hasMediaWithDistress?: boolean;
+  /** @deprecated Ignored under V2.1 AI–Daktari Policy. */
+  existingProfiles?: DaktariContextProfile[];
+  referenceTime?: Date;
+}): DaktariAIIntelligenceResult {
+  return buildDaktariDirectoryHandoffForAI({
+    question: params.question,
+    farmerLocation: params.farmerLocation,
+    farmerPrimaryLivestock: params.farmerPrimaryLivestock,
+    hasEmergency: params.hasEmergency,
+    hasMediaWithDistress: params.hasMediaWithDistress
+  });
+}
+
+/**
+ * @deprecated V2.1 AI–Daktari Policy: Replaced by `buildDaktariDirectoryHandoffForAI()`.
+ * Ignores `existingProfiles` and never queries the professional registry.
+ */
+export async function getDaktariIntelligenceForAI(params: {
+  question: string;
+  farmerLocation?: string;
+  farmerPrimaryLivestock?: string;
+  hasEmergency?: boolean;
+  hasMediaWithDistress?: boolean;
+  /** @deprecated Ignored under V2.1 AI–Daktari Policy. */
+  existingProfiles?: DaktariContextProfile[];
+  referenceTime?: Date;
+}): Promise<DaktariAIIntelligenceResult> {
+  return buildDaktariDirectoryHandoffForAI({
+    question: params.question,
+    farmerLocation: params.farmerLocation,
+    farmerPrimaryLivestock: params.farmerPrimaryLivestock,
+    hasEmergency: params.hasEmergency,
+    hasMediaWithDistress: params.hasMediaWithDistress
+  });
 }

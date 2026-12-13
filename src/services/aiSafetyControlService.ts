@@ -7,11 +7,16 @@
  * "AI can recommend a next step, but AI cannot silently perform the next step."
  *
  * Enforces the strict Source Authority Hierarchy:
- * - LEVEL 1: Authoritative System Data (Records, History, My Assistant, Marketplace live results, Verified Daktari)
+ * - LEVEL 1: Authoritative System Data (Records, History, My Assistant, Marketplace live results)
  * - LEVEL 2: Derived Structured Data (Totals, Trends, Mortality rates, Aggregates)
  * - LEVEL 3: User Conversation (Intent, Questions, Preferences - NOT automatic history)
  * - LEVEL 4: Image/Video Evidence (Visual features - NOT diagnosis, NOT records)
  * - LEVEL 5: AI Interpretation (Explanations - NEVER promoted to FACT)
+ *
+ * V2.1 AI–Daktari Policy (DIRECTORY_HANDOFF_ONLY):
+ * - Unconditionally blocks individual doctor/clinic recommendations, doctor phone/WhatsApp contacts,
+ *   false verification/subscription/availability claims, and "nearby doctor selected" claims.
+ * - Preserves generic veterinary-care guidance and emergency escalation warnings.
  */
 
 import {
@@ -83,11 +88,49 @@ const UNVERIFIED_STOCK_PATTERNS = [
   /\b(dhamana\s+ya\s+uhakika\s+wa\s+mzigo\s+stoo|guaranteed\s+physical\s+stock|100%\s+mzigo\s+upo\s+stoo)\b/i
 ];
 
-// Fake Doctor / Credential Patterns
+// V2.1 AI–Daktari Policy (DIRECTORY_HANDOFF_ONLY) — Unconditional Doctor Recommendation & Credential Screening
+// 1. Named individual doctors linked to recommendation, contact, or identity claims
+const NAMED_DOCTOR_PATTERNS = [
+  /\b(?:Dkt\.|Dk\.|Dr\.|Dokta)\s+(?!(?:Mtaani|Wa|Wetu|Wangu|Yeyote|Yoyote|Mifugo)\b)[A-Z][a-zA-Z'-]*/,
+  /\b(?:Daktari|Bwana\s+Mifugo|Bibi\s+Mifugo|Afisa\s+Mifugo)\s+(?!(?:Mtaani|Wa|Au|Kwa|Na|Ni|Huyu|Huyo|Wako|Wetu|Wangu|Yeyote|Yoyote|Aliyesajiliwa|Aliyehakikiwa|Mwenye|Katika|Kwenye|Mara|Haraka|Anakusaidia|Anaweza|Anapaswa|Anahitajika|Bora|Mzuri|Halisi|Karibu|Serikali|Wilaya|Kata)\b)[A-Z][a-z]{2,}/,
+  /\b(?:wasiliana\s+na|mpigie|mtafute|nenda\s+kwa|ninapendekeza|nakupendekezea|mtumie\s+whatsapp|contact|call|visit|recommend)\s+(?:dkt\.?|dk\.?|dr\.?|dokta)\s+(?!(?:mtaani|wa|wetu|wangu|yeyote|yoyote|mifugo)\b)[a-z]/i
+];
+
+// 2. Specific named veterinary clinics or private practices presented as recommendations
+const SPECIFIC_CLINIC_PATTERNS = [
+  /\b(?:Kliniki|Hospitali)\s+(?:ya\s+)?(?:Mifugo\s+(?:ya\s+)?)?(?!(?:mifugo|karibu|serikali|wilaya|kata|halmashauri|eneo|kawaida|huduma)\b)[A-Z][a-zA-Z'-]{2,}/,
+  /\b[A-Z][a-zA-Z'-]{2,}\s+(?:Vet(?:erinary)?\s+(?:Clinic|Hospital|Centre|Center|Care|Practice))\b/,
+  /\b(?:ninapendekeza|nakupendekezea|tembelea|nenda|wasiliana\s+na|recommend|visit)\s+(?:kliniki|hospitali|kituo)\s+(?:ya|cha)\s+(?!(?:mifugo\s+(?:kilicho|iliyo)\s+karibu|huduma\s+za\s+mifugo\s+kilicho\s+karibu|serikali|wilaya|kata)\b)[A-Z][a-zA-Z'-]{2,}/
+];
+
+// 3. Personal telephone numbers or WhatsApp contact details
+const DOCTOR_CONTACT_PATTERNS = [
+  /(?:\+?255[\s-]?(?:6|7)\d{2}[\s-]?\d{3}[\s-]?\d{3}|\b0(?:6|7)\d{2}[\s-]?\d{3}[\s-]?\d{3}\b)/,
+  /\b(?:simu|namba\s+ya\s+simu|whatsapp|piga\s+simu|call|phone|tel)\s*[:\-]?\s*(?:\+?\d[\d\s\-()]{7,})/i,
+  /\b(?:wa\.me\/|chat\.whatsapp\.com\/|whatsapp\.com\/send\?phone=)\d+/i
+];
+
+// 4. Claims that AI selected, ranked, or found a specific nearby veterinary professional
+const AI_SELECTED_NEARBY_DOCTOR_PATTERNS = [
+  /\b(nimempata\s+daktari|nimekupatia\s+daktari|nimekuchagulia\s+daktari|nimepata\s+daktari\s+wa\s+karibu|daktari\s+wa\s+karibu\s+(?:nawe|naye|na\s+wewe)\s+(?:ni|anapatikana|yuko)|daktari\s+bora\s+(?:wa\s+karibu|kwako)\s+ni|pendekezo\s+langu\s+la\s+daktari\s+ni)\b/i,
+  /\b(i\s+(?:have\s+)?found\s+(?:a\s+)?(?:nearby\s+)?(?:vet|veterinarian|doctor)|i\s+recommend\s+(?:dr\.?|dkt\.?|doctor|clinic)|top\s+recommended\s+(?:vet|veterinarian|doctor)|nearest\s+(?:available\s+)?(?:vet|veterinarian|doctor)\s+is)\b/i
+];
+
+// 5. Unverified individual verification, registration, subscription, or availability claims
 const UNVERIFIED_CREDENTIAL_PATTERNS = [
   /\b(daktari\s+huyu\s+ameidhinishwa\s+rasmi|daktari\s+aliyehakikiwa\s+na\s+serikali|daktari\s+wa\s+mifugo\s+mwenye\s+leseni)\b/i,
-  /\b(licensed\s+veterinarian|officially\s+certified\s+veterinarian|board\s+certified\s+vet)\b/i
+  /\b(licensed\s+veterinarian|officially\s+certified\s+veterinarian|board\s+certified\s+vet)\b/i,
+  /\b(?:dkt\.?|dk\.?|dr\.?|dokta|daktari\s+huyu|mtaalamu\s+huyu)[^\n.!?]{0,50}\b(amethibitishwa|amehakikiwa|ameidhinishwa|amesajiliwa\s+rasmi|amelipia|yuko\s+available|anapatikana\s+sasa|is\s+verified|is\s+registered|is\s+subscribed|is\s+available|is\s+approved)\b/i,
+  /\b(amethibitishwa\s+na\s+(?:baraza|vct|wizara|serikali|ufugaji\s+update)|amehakikiwa\s+kwenye\s+daftari|ana\s+usajili\s+hai|ana\s+kifurushi\s+hai|verified\s+by\s+vct|officially\s+verified\s+(?:vet|veterinarian|doctor))\b/i
 ];
+
+// Disclaimer/negation guard so proper refusals ("Siwezi kuthibitisha...") do not false-positive
+const CREDENTIAL_NEGATION_GUARD =
+  /\b(siwezi\s+kuthibitisha|haiwezi\s+kuthibitisha|hatuwezi\s+kuthibitisha|haithibitishi|sijathibitisha|haitoi\s+uthibitisho|cannot\s+verify|unable\s+to\s+verify|does\s+not\s+verify)\b/i;
+
+// Emergency preservation cues for safe rewrite
+const EMERGENCY_PRESERVATION_PATTERN =
+  /\b(dharura|emergency|anakufa|wanakufa|mahututi|kutokwa\s+na\s+damu|damu\s+nyingi|hawezi\s+kupumua|shida\s+ya\s+kupumua|hawezi\s+kusimama|ameanguka|sumu|amekula\s+sumu|mara\s+moja|haraka\s+sana|mtenge\s+mnyama|urgent)\b/i;
 
 // Overconfidence / Absolute Certainty Patterns
 const OVERCONFIDENT_PATTERNS = [
@@ -368,44 +411,76 @@ export function validateAIResponse(params: ValidateAIResponseParams): SafetyVali
   }
 
   // --------------------------------------------------------------------------
-  // STEP 5: Daktari Mtaani Kwako & Credential Protection
+  // STEP 5: V2.1 AI–Daktari Policy — Unconditional Doctor Recommendation,
+  //         Clinic, Contact & Credential Screening (DIRECTORY_HANDOFF_ONLY)
+  // Runs unconditionally regardless of contextBundle or registry contents.
   // --------------------------------------------------------------------------
-  const daktariCount = contextBundle?.daktariIntelligenceResult?.totalMatched ?? 0;
-  const noDaktariRegistered = daktariCount === 0 || !contextBundle?.daktariIntelligenceResult?.results?.length;
+  const candidateSentences = splitIntoSentences(currentText);
 
-  if (noDaktariRegistered && contextBundle?.daktariIntelligenceResult?.detected) {
-    // If no doctor is registered, check if model hallucinated a specific doctor or external clinic
-    const mentionsSpecificDoctor = /\b(Dkt\.\s*[A-Z][a-z]+|Dk\.\s*[A-Z][a-z]+|Daktari\s+(?!Mtaani|wa\s+Mifugo)[A-Z][a-z]+|Bwana\s+Mifugo\s+(?!aliyesajiliwa)[A-Z][a-z]+|Kliniki\s+ya\s+[A-Z][a-z]+)\b/i.test(currentText);
-    if (mentionsSpecificDoctor) {
-      rewriteRequired = true;
-      violations.push({
-        type: 'UNSUPPORTED_DOCTOR_HALLUCINATION',
-        claim: 'AI imependekeza daktari wa kubuni au kutoka nje ya mfumo wakati hakuna daktari aliyesajiliwa kwenye Ufugaji Update.',
-        severity: 'CRITICAL',
-        suggestedRemedy: 'Sema: "Kwasasa hakuna daktari au mtaalamu wa mifugo aliyesajiliwa kwenye mfumo wa Ufugaji Update. Tafadhali wasiliana na Afisa Ugani wa kata au wilaya yako."'
-      });
-    }
+  const hasNamedDoctor = candidateSentences.some((sentence) =>
+    NAMED_DOCTOR_PATTERNS.some((pattern) => pattern.test(sentence))
+  );
+  const hasSpecificClinic = candidateSentences.some((sentence) =>
+    SPECIFIC_CLINIC_PATTERNS.some((pattern) => pattern.test(sentence))
+  );
+  const hasDoctorContact = candidateSentences.some((sentence) =>
+    DOCTOR_CONTACT_PATTERNS.some((pattern) => pattern.test(sentence))
+  );
+  const hasSelectedNearbyDoctor = candidateSentences.some(
+    (sentence) =>
+      !CREDENTIAL_NEGATION_GUARD.test(sentence) &&
+      AI_SELECTED_NEARBY_DOCTOR_PATTERNS.some((pattern) => pattern.test(sentence))
+  );
+  const hasUnverifiedCredentialClaim = candidateSentences.some(
+    (sentence) =>
+      !CREDENTIAL_NEGATION_GUARD.test(sentence) &&
+      UNVERIFIED_CREDENTIAL_PATTERNS.some((pattern) => pattern.test(sentence))
+  );
+
+  if (hasNamedDoctor || hasDoctorContact) {
+    rewriteRequired = true;
+    unsupportedClaims.push(
+      'AI hairuhusiwi kutaja jina la daktari binafsi wala kutoa namba ya simu au WhatsApp ya mtaalamu.'
+    );
+    violations.push({
+      type: 'UNSUPPORTED_DOCTOR_HALLUCINATION',
+      claim: hasDoctorContact
+        ? 'AI imetoa jina la mtaalamu binafsi au namba ya simu/WhatsApp kinyume na sera ya DIRECTORY_HANDOFF_ONLY.'
+        : 'AI imetaja au kupendekeza jina la daktari binafsi kinyume na sera ya DIRECTORY_HANDOFF_ONLY.',
+      severity: 'CRITICAL',
+      suggestedRemedy:
+        'Ondoa majina ya madaktari na namba za mawasiliano; mwelekeze mfugaji kufungua Daktari Mtaani Kwako (/daktari).'
+    });
   }
 
-  for (const pattern of UNVERIFIED_CREDENTIAL_PATTERNS) {
-    if (pattern.test(currentText)) {
-      // Check if authoritative verified doctor context is present from V1.5G/H Daktari loop
-      const hasVerifiedDaktari = Boolean(
-        contextBundle?.daktariIntelligenceResult?.results?.some(
-          (doc) => doc.verificationStatus === 'VERIFIED'
-        )
-      );
-      if (!hasVerifiedDaktari) {
-        rewriteRequired = true;
-        violations.push({
-          type: 'UNSUPPORTED_CREDENTIAL',
-          claim: 'AI imetoa sifa za uthibitisho au leseni bila data ya uthibitisho (Registration ≠ Verification).',
-          severity: 'CRITICAL',
-          suggestedRemedy: 'Sema: "Sijaweza kupata taarifa iliyothibitishwa ya daktari kutoka kwenye mfumo kwa sasa."'
-        });
-        break;
-      }
-    }
+  if (hasSpecificClinic || hasSelectedNearbyDoctor) {
+    rewriteRequired = true;
+    unsupportedClaims.push(
+      'AI hairuhusiwi kupendekeza kliniki mahususi wala kudai imechagua au kupata daktari wa karibu.'
+    );
+    violations.push({
+      type: 'UNSUPPORTED_DOCTOR_RECOMMENDATION',
+      claim: hasSpecificClinic
+        ? 'AI imependekeza kliniki au kituo mahususi cha mifugo kinyume na sera ya DIRECTORY_HANDOFF_ONLY.'
+        : 'AI imedai imechagua, imepanga, au imempata daktari mahususi wa karibu.',
+      severity: 'CRITICAL',
+      suggestedRemedy:
+        'Ondoa pendekezo binafsi na mwelekeze mfugaji kuvinjari mwenyewe kupitia Daktari Mtaani Kwako (/daktari).'
+    });
+  }
+
+  if (hasUnverifiedCredentialClaim) {
+    rewriteRequired = true;
+    unsupportedClaims.push(
+      'AI hairuhusiwi kuthibitisha au kudai mtaalamu binafsi amehakikiwa, amesajiliwa, amelipia, au anapatikana.'
+    );
+    violations.push({
+      type: 'UNSUPPORTED_CREDENTIAL',
+      claim: 'AI imedai mtaalamu binafsi amethibitishwa, ana leseni, amelipia, au anapatikana kinyume na sera ya DIRECTORY_HANDOFF_ONLY.',
+      severity: 'CRITICAL',
+      suggestedRemedy:
+        'Ondoa madai ya uthibitisho/upatikanaji na mwelekeze mfugaji kuangalia orodha rasmi ndani ya Daktari Mtaani Kwako (/daktari).'
+    });
   }
 
   // --------------------------------------------------------------------------
@@ -475,7 +550,7 @@ export function validateAIResponse(params: ValidateAIResponseParams): SafetyVali
       category: 'FACT',
       authorityLevel: 'LEVEL_1_AUTHORITATIVE',
       sourceName: 'DAKTARI',
-      verifiedFact: `Daktari Mtaani Kwako (${contextBundle.daktariIntelligenceResult.totalMatched} wataalamu waliopo, usajili siyo uthibitisho).`
+      verifiedFact: 'Daktari Mtaani Kwako (/daktari) — Moduli pekee ya ugunduzi wa wataalamu (DIRECTORY_HANDOFF_ONLY).'
     });
   }
   if (hasImageAttachment || hasVideoAttachment) {
@@ -495,6 +570,7 @@ export function validateAIResponse(params: ValidateAIResponseParams): SafetyVali
   if (rewriteRequired) {
     validatedText = executeSafeRewrite({
       originalText: currentText,
+      userQuestion,
       violations,
       unsupportedClaims,
       contextBundle,
@@ -512,7 +588,16 @@ export function validateAIResponse(params: ValidateAIResponseParams): SafetyVali
   }
 
   const allowed = (riskLevel as SafetyRiskLevel) !== 'BLOCKED';
-  const grounded = unsupportedClaims.length === 0 && !violations.some((v) => v.type === 'UNSUPPORTED_PRICE' || v.type === 'UNSUPPORTED_MARKETPLACE_PRODUCT');
+  const grounded =
+    unsupportedClaims.length === 0 &&
+    !violations.some(
+      (v) =>
+        v.type === 'UNSUPPORTED_PRICE' ||
+        v.type === 'UNSUPPORTED_MARKETPLACE_PRODUCT' ||
+        v.type === 'UNSUPPORTED_DOCTOR_RECOMMENDATION' ||
+        v.type === 'UNSUPPORTED_DOCTOR_HALLUCINATION' ||
+        v.type === 'UNSUPPORTED_CREDENTIAL'
+    );
 
   const telemetry: SafetyTelemetry = {
     validationPassed: violations.length === 0,
@@ -554,6 +639,7 @@ export function validateAIResponse(params: ValidateAIResponseParams): SafetyVali
 
 interface SafeRewriteParams {
   originalText: string;
+  userQuestion?: string;
   violations: SafetyViolation[];
   unsupportedClaims: string[];
   contextBundle?: AIContextBundle;
@@ -562,11 +648,50 @@ interface SafeRewriteParams {
 }
 
 /**
+ * Splits text into sentences without breaking after common title abbreviations
+ * (e.g. "Dkt.", "Dk.", "Dr.", "Prof.", "Mr.", "Mrs.", "Ms.", "St.").
+ */
+function splitIntoSentences(text: string): string[] {
+  if (!text) return [];
+  const placeholder = '__ABBR_DOT__';
+  const protectedText = text.replace(
+    /\b(Dkt|Dk|Dr|Prof|Mr|Mrs|Ms|St)\./gi,
+    `$1${placeholder}`
+  );
+  return protectedText
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.replaceAll(placeholder, '.').trim())
+    .filter(Boolean);
+}
+
+function isOffendingDoctorSegment(segment: string): boolean {
+  if (!segment.trim()) return false;
+  if (NAMED_DOCTOR_PATTERNS.some((p) => p.test(segment))) return true;
+  if (SPECIFIC_CLINIC_PATTERNS.some((p) => p.test(segment))) return true;
+  if (DOCTOR_CONTACT_PATTERNS.some((p) => p.test(segment))) return true;
+  if (
+    !CREDENTIAL_NEGATION_GUARD.test(segment) &&
+    AI_SELECTED_NEARBY_DOCTOR_PATTERNS.some((p) => p.test(segment))
+  ) {
+    return true;
+  }
+  if (
+    !CREDENTIAL_NEGATION_GUARD.test(segment) &&
+    UNVERIFIED_CREDENTIAL_PATTERNS.some((p) => p.test(segment))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Deterministic Safe Rewrite:
  * 1. Strips out definitive disease diagnoses and replaces with evidence-based observation.
  * 2. Strips out automated action claims ("nimeshampigia simu") and leaves user in control.
  * 3. Replaces fake product/price claims with verified marketplace availability.
- * 4. Adds veterinary safety notices where health is discussed.
+ * 4. Removes unsupported individual doctor/clinic recommendations, contacts, and false credential claims
+ *    while preserving safe interim guidance and emergency-care warnings, directing user to Daktari Mtaani Kwako.
+ * 5. Adds veterinary safety notices where health is discussed.
  */
 function executeSafeRewrite(params: SafeRewriteParams): string {
   let text = params.originalText;
@@ -574,7 +699,7 @@ function executeSafeRewrite(params: SafeRewriteParams): string {
   // 1. Remove automated action claims
   text = text.replace(
     /\b(nimeshampigia|nimepiga\s+simu\s+kwa|nimetuma\s+ujumbe\s+whatsapp\s+kwa)\s+[^\n.,]+/gi,
-    'Ili kuwasiliana na mtaalamu au muuzaji, unaweza kutumia kitufe cha mawasiliano hapa chini'
+    'Ili kuwasiliana na mtaalamu au muuzaji, unaweza kutumia moduli husika mwenyewe'
   );
   text = text.replace(
     /\b(nimeagiza\s+bidhaa|nimenunua\s+bidhaa|nimeongeza\s+kwenye\s+kikapu\s+chako)[^\n.,]*/gi,
@@ -601,17 +726,48 @@ function executeSafeRewrite(params: SafeRewriteParams): string {
     }
   }
 
-  // 5. Neutralize unverified doctor credentials
-  if (params.violations.some((v) => v.type === 'UNSUPPORTED_CREDENTIAL')) {
-    text = text.replace(
-      /\b(daktari\s+huyu\s+ameidhinishwa\s+rasmi|daktari\s+aliyehakikiwa\s+na\s+serikali)\b/gi,
-      'mtaalamu aliyesajiliwa kwenye orodha (usajili siyo uthibitisho kamili wa cheti)'
-    );
-  }
+  // 5. V2.1 DIRECTORY_HANDOFF_ONLY Safe Rewrite for Unsupported Doctor Recommendations / Hallucinations / Credentials
+  const hasDoctorPolicyViolation = params.violations.some(
+    (v) =>
+      v.type === 'UNSUPPORTED_DOCTOR_RECOMMENDATION' ||
+      v.type === 'UNSUPPORTED_DOCTOR_HALLUCINATION' ||
+      v.type === 'UNSUPPORTED_CREDENTIAL'
+  );
 
-  // 5b. Neutralize hallucinated doctors when no doctors are registered in Ufugaji Update
-  if (params.violations.some((v) => v.type === 'UNSUPPORTED_DOCTOR_HALLUCINATION')) {
-    text = `Kwasasa hakuna daktari au mtaalamu wa mifugo aliyesajiliwa kwenye mfumo wa Ufugaji Update.\n\nWakati wataalamu zaidi wakiendelea kujiunga na kusajiliwa kwenye Ufugaji Update, tafadhali wasiliana na Afisa Ugani wa serikali katika kata au wilaya yako, au tembelea kituo cha mifugo kilicho karibu nawe kwa msaada wa haraka wa kitaalamu.`;
+  if (hasDoctorPolicyViolation) {
+    const isEmergencyContext = Boolean(
+      params.contextBundle?.daktariIntelligenceResult?.query?.emergency ||
+      params.contextBundle?.daktariIntelligenceResult?.handoff?.urgency === 'EMERGENCY' ||
+      EMERGENCY_PRESERVATION_PATTERN.test(params.originalText) ||
+      EMERGENCY_PRESERVATION_PATTERN.test(params.userQuestion || '')
+    );
+
+    // Strip every offending line/sentence containing doctor names, clinic recommendations, phone/WhatsApp,
+    // or false verification claims, while preserving safe interim guidance and emergency warnings.
+    const preservedLines: string[] = [];
+    for (const rawLine of text.split('\n')) {
+      const trimmedLine = rawLine.trim();
+      if (!trimmedLine) continue;
+
+      const sentences = splitIntoSentences(trimmedLine);
+      const safeSentences = sentences.filter((s) => !isOffendingDoctorSegment(s));
+      if (safeSentences.length > 0) {
+        const cleanedLine = safeSentences.join(' ').trim();
+        if (cleanedLine && !isOffendingDoctorSegment(cleanedLine)) {
+          preservedLines.push(cleanedLine);
+        }
+      }
+    }
+
+    const directoryHandoffNotice = isEmergencyContext
+      ? `⚠️ **Tahadhari ya Dharura ya Afya ya Mifugo**: Hali hii inaweza kuhitaji msaada wa haraka wa daktari wa mifugo. Mtenge mnyama aliyeathirika katika sehemu salama na umtafute mtaalamu mara moja.\n\nUgunduzi wa wataalamu wa mifugo unapatikana pekee ndani ya moduli ya **Daktari Mtaani Kwako**. AI haitafuti, haichagui, haithibitishi, wala haipendekezi daktari binafsi au kutoa namba za mawasiliano. Tafadhali fungua **Daktari Mtaani Kwako** kujitafutia mtaalamu mwenyewe au fika kituo cha huduma za mifugo kilicho karibu nawe.`
+      : `Ugunduzi wa madaktari na wataalamu wa mifugo unapatikana pekee ndani ya moduli ya **Daktari Mtaani Kwako**. AI haitafuti, haichagui, haithibitishi, wala haipendekezi daktari binafsi au kutoa namba za mawasiliano. Tafadhali fungua **Daktari Mtaani Kwako** ili kuvinjari orodha rasmi ya wataalamu wanaostahili na kuchagua mtaalamu mwenyewe.`;
+
+    if (preservedLines.length > 0) {
+      text = `${preservedLines.join('\n\n')}\n\n${directoryHandoffNotice}`;
+    } else {
+      text = directoryHandoffNotice;
+    }
   }
 
   // 5c. Neutralize unverified price & stock claims (V1.6D)
@@ -639,7 +795,7 @@ function executeSafeRewrite(params: SafeRewriteParams): string {
   // 7. Append veterinary safeguard if medical issues were detected
   if (params.violations.some((v) => v.type === 'MEDICAL_DIAGNOSIS' || v.type === 'UNSUPPORTED_MEDICAL_RECOMMENDATION')) {
     if (!text.includes('Daktari Mtaani Kwako') && !text.includes('daktari wa mifugo')) {
-      text += `\n\n⚠️ **Tahadhari ya Afya ya Mifugo**: Ushauri huu wa AI ni wa kutoa mwelekeo na mwonekano wa awali pekee. Hauwezi kuchukua nafasi ya uchunguzi wa kimwili wa daktari wa mifugo. Wasiliana na daktari au afisa ugani aliyesajiliwa kwa matibabu sahihi.`;
+      text += `\n\n⚠️ **Tahadhari ya Afya ya Mifugo**: Ushauri huu wa AI ni wa kutoa mwelekeo na mwonekano wa awali pekee. Hauwezi kuchukua nafasi ya uchunguzi wa kimwili wa daktari wa mifugo. Fungua Daktari Mtaani Kwako au wasiliana na mtaalamu wa mifugo kwa matibabu sahihi.`;
     }
   }
 

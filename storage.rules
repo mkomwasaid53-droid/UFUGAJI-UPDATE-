@@ -24,10 +24,52 @@ service firebase.storage {
       allow write: if isOwner(sellerUid);
     }
 
-    // User profile and farm media
+    // User profile Private Professional Verification Evidence & Credentials (V2.1 Phase 1B)
+    // Placed BEFORE the general /users/{userId}/{allPaths=**} rule so private professional
+    // files are NEVER world-readable and cannot be overwritten or deleted by clients.
+    match /users/{userId}/professionalEvidence/{fileName} {
+      allow read: if false;
+      allow create: if isOwner(userId) &&
+        request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 5 * 1024 * 1024 &&
+        request.resource.contentType in [
+          'application/pdf',
+          'image/jpeg',
+          'image/png',
+          'image/webp'
+        ] &&
+        fileName.matches('^[a-zA-Z0-9_\\-]+\\.(pdf|jpg|jpeg|png|webp)$');
+      allow update, delete: if false;
+    }
+
+    match /users/{userId}/professionalProfile/{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    match /users/{userId}/credentials/{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // Server-governed Professional Verification Evidence & Private Credentials (Zero-Trust V2.1 Phase 1B)
+    // Never publicly readable or directly writable by clients; accessed only via server-mediated admin review.
+    match /professionalVerificationEvidence/{professionalId}/{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    match /professionalCredentials/{professionalId}/{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // User profile and farm media (public avatar/farm images only; excludes private professional paths above)
     match /users/{userId}/{allPaths=**} {
       allow read: if true;
-      allow write: if isOwner(userId);
+      allow write: if isOwner(userId) && (
+        request.resource == null || (
+          request.resource.size <= 10 * 1024 * 1024 &&
+          request.resource.contentType.matches('image/.*')
+        )
+      );
     }
 
     // Marketplace Private Inbox Attachments (Strictly protected; never public)

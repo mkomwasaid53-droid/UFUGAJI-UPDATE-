@@ -122,6 +122,14 @@ export const Admin: React.FC = () => {
 
   const handleRoleUpdate = async (targetUid: string, newRole: UserRole) => {
     setUserUpdateMsg(null);
+    if (newRole === 'admin') {
+      setUserUpdateMsg({
+        id: targetUid,
+        text: 'Utoaji wa mamlaka ya Msimamizi (admin) unaruhusiwa tu kupitia mchakato uliothibitishwa wa seva.',
+        isError: true
+      });
+      return;
+    }
     try {
       const userRef = doc(db, 'users', targetUid);
       await updateDoc(userRef, {
@@ -133,7 +141,7 @@ export const Admin: React.FC = () => {
       );
       setUserUpdateMsg({
         id: targetUid,
-        text: `Cheo kilibadilishwa kuwa ${newRole === 'admin' ? 'Msimamizi' : newRole === 'seller' ? 'Muuzaji' : 'Mfugaji'}`
+        text: `Cheo kilibadilishwa kuwa ${newRole === 'seller' ? 'Muuzaji' : 'Mfugaji'}`
       });
       setEditingUserId(null);
     } catch (err) {

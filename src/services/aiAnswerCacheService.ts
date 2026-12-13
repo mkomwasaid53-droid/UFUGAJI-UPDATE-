@@ -267,26 +267,63 @@ export function assessCacheEligibility(
     };
   }
 
-  // 4. Private Veterinary / Emergency Consultations
+  // 4. Veterinary Directory / Doctor Search / Verification & Emergency Queries
+  // V2.1 AI–Daktari Policy (DIRECTORY_HANDOFF_ONLY):
+  // Explicit doctor-search, nearby-doctor, doctor-verification, and emergency requests MUST bypass global cache.
   const daktariKeywords = [
+    'nipatie daktari',
+    'nipe daktari',
+    'nitafutie daktari',
+    'natafuta daktari',
+    'nahitaji daktari',
+    'nataka daktari',
+    'kupata daktari',
+    'daktari wa karibu',
+    'daktari aliye karibu',
+    'daktari mtaani',
+    'daktari wa kuku',
+    "daktari wa ng'ombe",
+    'daktari wa ngombe',
+    'daktari wa mbuzi',
+    'daktari wa mifugo',
     'wasiliana na daktari',
     'namba ya daktari',
-    'daktari aliye karibu',
+    'mawasiliano ya daktari',
+    'bwana mifugo wa karibu',
+    'afisa mifugo wa karibu',
+    'find a vet',
+    'find a veterinarian',
+    'veterinarian near me',
+    'vet near me',
+    'doctor near me',
+    'nearby vet',
+    'recommend a vet',
+    'recommend a doctor',
     'dharura ya mifugo',
-    'mnyama wangu anakufa sasa',
+    'mnyama wangu anakufa',
+    'wanakufa ghafla',
+    'anakufa ghafla',
     'emergency vet'
+  ];
+
+  const daktariRegexPatterns = [
+    /\b(dkt\.?|dk\.?|dr\.?|dokta)\s+[a-z]+/i,
+    /\b(daktari|mtaalamu)\b.*\b(amethibitishwa|amehakikiwa|amesajiliwa|karibu|morogoro|arusha|dodoma|mwanza|dar\s+es\s+salaam|mbeya|tanga|iringa|kilimanjaro)\b/i,
+    /\b(dharura|mahututi|kutokwa\s+na\s+damu|hawezi\s+kupumua|hawezi\s+kusimama|amekula\s+sumu)\b/i
   ];
 
   const isDaktariConsultation =
     Boolean(input.daktariContextDetected) ||
     daktariKeywords.some((kw) => rawQ.includes(kw)) ||
+    daktariRegexPatterns.some((pattern) => pattern.test(rawQ)) ||
+    Boolean(input.selectedSources?.includes('DAKTARI')) ||
     Boolean(input.selectedSources?.includes('DAKTARI_PROFILES'));
 
   if (isDaktariConsultation) {
     return {
       eligible: false,
       category: 'DAKTARI_CONTEXTUAL',
-      reason: 'Veterinary consultation involves private medical context; bypassed global cache.'
+      reason: 'Doctor discovery, verification, or veterinary emergency query bypassed global answer cache (V2.1 DIRECTORY_HANDOFF_ONLY).'
     };
   }
 
@@ -316,6 +353,12 @@ export function lookupAnswerCache(
   const config = getAiBusinessConfig();
   if (!config.answerCacheEnabled) {
     return { status: 'BYPASS', reason: 'Answer cache is globally disabled in config.' };
+  }
+
+  // 0. Defensive V2.1 Policy Guard: Never serve global cache for doctor-search or emergency questions
+  const lookupEligibility = assessCacheEligibility({ question });
+  if (!lookupEligibility.eligible && lookupEligibility.category === 'DAKTARI_CONTEXTUAL') {
+    return { status: 'BYPASS', reason: lookupEligibility.reason };
   }
 
   const lang = options?.language || 'sw';
@@ -355,6 +398,17 @@ export function lookupAnswerCache(
     return { status: 'INVALIDATED', record, reason: 'Cache record is flagged or failed safety status.' };
   }
 
+  // 4. V2.1 Anti-Replay Guard: Never replay cached answers containing named doctors or phone contacts
+  if (containsNamedDoctorOrPhoneContact(record.answerText)) {
+    record.validationStatus = 'INVALID';
+    record.safetyStatus = 'FAILED';
+    return {
+      status: 'INVALIDATED',
+      record,
+      reason: 'Cached answer contained legacy named professional recommendation or contact and was invalidated.'
+    };
+  }
+
   // Update hit counter metadata
   if (!record.usageMetadata) {
     record.usageMetadata = { hitCount: 0, lastHitAt: now.toISOString() };
@@ -384,6 +438,21 @@ export interface WriteAnswerCacheInput {
   userId?: string;
 }
 
+/**
+ * Defensive detector preventing legacy/named doctor recommendations or personal phone contacts
+ * from ever being written to or replayed from the global answer cache.
+ */
+function containsNamedDoctorOrPhoneContact(text: string): boolean {
+  if (!text) return false;
+  if (/\b(?:Dkt\.|Dk\.|Dr\.|Dokta)\s+(?!(?:Mtaani|Wa|Wetu|Wangu|Yeyote|Yoyote|Mifugo)\b)[A-Z][a-zA-Z'-]*/.test(text)) {
+    return true;
+  }
+  if (/(?:\+?255[\s-]?(?:6|7)\d{2}[\s-]?\d{3}[\s-]?\d{3}|\b0(?:6|7)\d{2}[\s-]?\d{3}[\s-]?\d{3}\b)/.test(text)) {
+    return true;
+  }
+  return false;
+}
+
 export function writeAnswerCache(input: WriteAnswerCacheInput): AiAnswerCacheRecord | null {
   const config = getAiBusinessConfig();
   if (!config.answerCacheEnabled) {
@@ -391,6 +460,18 @@ export function writeAnswerCache(input: WriteAnswerCacheInput): AiAnswerCacheRec
   }
 
   const category = input.category || 'GLOBAL_GENERAL_KNOWLEDGE';
+  // Never write DAKTARI_CONTEXTUAL or doctor-search/emergency queries to cache
+  if (category === 'DAKTARI_CONTEXTUAL') {
+    return null;
+  }
+  const writeEligibility = assessCacheEligibility({ question: input.question });
+  if (!writeEligibility.eligible && writeEligibility.category === 'DAKTARI_CONTEXTUAL') {
+    return null;
+  }
+  // Never cache answers containing named doctor recommendations or phone contacts
+  if (containsNamedDoctorOrPhoneContact(input.answerText)) {
+    return null;
+  }
   // Personalized or dynamic categories must NOT be saved in global cache!
   if (category !== 'GLOBAL_GENERAL_KNOWLEDGE' && !input.userId) {
     return null;

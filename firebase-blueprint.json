@@ -779,6 +779,49 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["campaignId", "advertiserName", "campaignName", "placementId", "imageUrl", "destinationUrl", "status", "version", "createdBy", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "professionalCredentials": {
+      "title": "Private Professional Registry Credentials & Evidence Metadata",
+      "description": "Protected server-governed verification metadata and internal admin notes for Daktari Mtaani Kwako V2.1 professionals.",
+      "type": "object",
+      "properties": {
+        "professionalId": { "type": "string" },
+        "evidenceSummary": { "type": ["string", "null"] },
+        "internalAdminNotes": { "type": ["string", "null"] },
+        "updatedByAdminUid": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["professionalId", "updatedByAdminUid", "updatedAt"]
+    },
+    "professionalRegistryAudits": {
+      "title": "Professional Registry Append-Only Audit Events",
+      "description": "Server-authoritative immutable audit trail for all Daktari Mtaani Kwako V2.1 registry and verification actions.",
+      "type": "object",
+      "properties": {
+        "eventId": { "type": "string" },
+        "professionalId": { "type": "string" },
+        "actorAdminUid": { "type": "string" },
+        "eventType": {
+          "type": "string",
+          "enum": [
+            "PROFESSIONAL_CREATED",
+            "PROFESSIONAL_UPDATED",
+            "VERIFICATION_GRANTED",
+            "VERIFICATION_REJECTED",
+            "VERIFICATION_CORRECTED",
+            "VERIFICATION_SUSPENDED",
+            "VERIFICATION_REINSTATED",
+            "REGISTRATION_ACTIVATED",
+            "REGISTRATION_DEACTIVATED",
+            "VERIFICATION_EXPIRED",
+            "PROFESSIONAL_ARCHIVED"
+          ]
+        },
+        "timestamp": { "type": "string" },
+        "reason": { "type": "string" },
+        "changedFields": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["eventId", "professionalId", "actorAdminUid", "eventType", "timestamp", "reason", "changedFields"]
     }
   }
 }

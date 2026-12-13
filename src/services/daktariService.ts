@@ -38,25 +38,9 @@ export const daktariService = {
         }
       });
 
-      // If professionals collection is empty, check users collection for backwards-compatible subcollections
-      if (list.length === 0) {
-        try {
-          const usersCol = collection(db, 'users');
-          const usersSnap = await getDocs(usersCol);
-          for (const uDoc of usersSnap.docs) {
-            try {
-              const pRef = doc(db, 'users', uDoc.id, 'professionalProfile', 'profile');
-              const pSnap = await getDoc(pRef);
-              if (pSnap.exists()) {
-                const pData = pSnap.data() as ProfessionalProfile;
-                if (pData && pData.registrationStatus !== 'suspended') {
-                  list.push({ ...pData, uid: pData.uid || uDoc.id });
-                }
-              }
-            } catch {}
-          }
-        } catch {}
-      }
+      // Note (V2.1 Phase 1C.1 Step 2 Corrective):
+      // Legacy fallback reading /users/{uid}/professionalProfile/profile has been removed.
+      // Only canonical /professionals/{professionalId} documents are queried.
 
       // Filter
       let filtered = list;
@@ -174,12 +158,6 @@ export const daktariService = {
         return snap.data() as ProfessionalProfile;
       }
 
-      // 2. Fallback to /users/{uid}/professionalProfile/profile
-      const userPRef = doc(db, 'users', uid, 'professionalProfile', 'profile');
-      const userPSnap = await getDoc(userPRef);
-      if (userPSnap.exists()) {
-        return userPSnap.data() as ProfessionalProfile;
-      }
       return null;
     } catch (err) {
       console.error('Hitilafu ya kupata wasifu wa daktari:', err);

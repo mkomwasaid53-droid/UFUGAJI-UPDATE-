@@ -126,7 +126,8 @@ export interface AiChatMessage {
   videoAttachment?: AiVideoAttachment;
   historyQuestionResult?: import('./types/historyQuestionTypes').HistoryQuestionResult;
   contextBundle?: import('./types/contextOrchestration').AIContextBundle;
-  daktariIntelligence?: import('./types/aiDaktariLoop').DaktariAIIntelligenceResult;
+  /** @deprecated V2.1 AI–Daktari Policy (Step 3): Legacy field stripped during sanitization; never rendered. */
+  daktariIntelligence?: never;
 }
 
 export interface AiConversation {
@@ -335,14 +336,36 @@ export * from './types/aiDoctorAction';
 export * from './types/visualMarketplace';
 export * from './types/historyQuestionTypes';
 export type {
+  StandardProfessionalCategory,
+  LegacyProfessionalType,
   ProfessionalType,
+  RegistryVerificationStatus,
+  RegistryRegistrationStatus,
+  VerificationEvidenceStatus,
   RegistrationStatus,
   DoctorVerificationStatus,
+  VerificationStatus,
   SubscriptionStatus,
   RegistrationPaymentStatus,
+  FirestoreTimestampLike,
+  FirestoreTimestampValue,
+  ProfessionalCategoryDefinition,
+  VerificationAuthorityType,
+  AuthorityConfigurationStatus,
+  VerificationAuthorityConfig,
+  LegacyRecordClassification,
+  ProfessionalRegistryRecord,
+  ProfessionalEligibilityPolicy,
+  ProfessionalIneligibilityReason,
+  ProfessionalEligibilityResult,
+  ProfessionalRegistryAuditEventType,
+  SafeAuditPrimitive,
+  SafeAuditValue,
+  ProfessionalRegistryAuditEvent,
   ProfessionalProfile,
   ProfessionalCredentials,
   DoctorFilterOptions
 } from './types/daktari';
 export * from './types/contextOrchestration';
+
 

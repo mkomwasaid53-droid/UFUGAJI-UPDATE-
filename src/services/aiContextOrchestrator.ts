@@ -58,7 +58,7 @@ import { CombinedContextReasoningResult } from '../types/aiCombinedReasoning';
 import { MarketplaceAIIntelligenceResult } from '../types/aiMarketplace';
 import { MyAssistantAIIntelligenceResult } from '../types/aiMyAssistant';
 import { DaktariAIIntelligenceResult } from '../types/aiDaktariLoop';
-import { getDaktariIntelligenceForAISync } from './aiDaktariLoopService';
+import { buildDaktariDirectoryHandoffForAI } from './aiDaktariLoopService';
 
 // Maximum characters allowed per context source to enforce token budgeting
 const DEFAULT_MAX_TOKEN_BUDGET = 3500; // ~14,000 characters equivalent
@@ -1029,12 +1029,12 @@ export function extractVideoContext(
 }
 
 /**
- * V1.5G Daktari Mtaani Kwako Context Extractor
- * Incorporates real registered doctor profiles into the context bundle when requested.
- * Enforces:
- * - Registration ≠ Verification
- * - Private consultation boundary (consultation data is never in AI context)
- * - Explicit contact gate (AI never auto-contacts doctor)
+ * V2.1 AI–Daktari Integration Policy Context Extractor (DIRECTORY_HANDOFF_ONLY).
+ *
+ * Strictly emits ONLY generic directory-handoff guidance when veterinary intent or
+ * emergency signals are detected. NEVER includes individual professional profiles,
+ * doctor names, titles, phone numbers, WhatsApp numbers, locations, credentials,
+ * topRecommendation, or registry counts (`totalMatched`).
  */
 export function extractDaktariContext(
   daktariResult?: DaktariAIIntelligenceResult
@@ -1048,7 +1048,8 @@ export function extractDaktariContext(
       searchIntent: undefined,
       specialty: undefined,
       location: undefined,
-      verifiedDoctorsAvailable: 0,
+      directoryRoute: '/daktari',
+      policyMode: 'DIRECTORY_HANDOFF_ONLY',
       note: 'Hakuna hitaji la daktari wa mifugo lililotambuliwa katika swali hili.'
     };
     return {
@@ -1062,7 +1063,7 @@ export function extractDaktariContext(
         sensitivity: 'SYSTEM_INTERNAL',
         estimatedTokens: 0,
         characterCount: 0,
-        reason: 'Hakuna utafutaji wa daktari uliohitajika.',
+        reason: 'Hakuna mwongozo wa Daktari Mtaani Kwako uliohitajika.',
         data: placeholderContainer
       },
       container: placeholderContainer,
@@ -1070,57 +1071,34 @@ export function extractDaktariContext(
     };
   }
 
-  const verifiedCount = daktariResult.results.filter(
-    (r) => r.verificationStatus === 'VERIFIED'
-  ).length;
-
   const container: DaktariContextData = {
     searchIntent: daktariResult.intent,
     specialty: daktariResult.query.specialty || daktariResult.query.livestockType,
     location: daktariResult.query.region,
-    verifiedDoctorsAvailable: verifiedCount,
+    directoryRoute: '/daktari',
+    policyMode: 'DIRECTORY_HANDOFF_ONLY',
     note: daktariResult.deterministicExplanationSwahili
   };
 
   const lines: string[] = [];
-  lines.push(`--- [DAKTARI MTAANI KWAKO / LEVEL_1_AUTHORITATIVE (Professional Discovery Module)] ---`);
-  lines.push(`Nia ya Utafutaji (Search Intent): ${daktariResult.intent}`);
-  if (daktariResult.query.livestockType) lines.push(`Mifugo Inayolengwa: ${daktariResult.query.livestockType}`);
-  if (daktariResult.query.region) lines.push(`Eneo/Mkoa: ${daktariResult.query.region}`);
-  if (daktariResult.query.emergency) lines.push(`Hali ya Dharura: NDIYO (Emergency 24/7)`);
-  lines.push(`Ufafanuzi Rasmi: ${daktariResult.deterministicExplanationSwahili}`);
-
-  if (daktariResult.results.length > 0) {
-    lines.push(`\nWataalamu Halisi Waliosajiliwa (${daktariResult.results.length}):`);
-    daktariResult.results.slice(0, 3).forEach((doc, idx) => {
-      const verifLabel =
-        doc.verificationStatus === 'VERIFIED'
-          ? 'IMEHAKIKIWA RASMI (VERIFIED)'
-          : 'IMESAJILIWA - HAIJADHIBITISHWA (REGISTERED)';
-      const livestockTypesStr = Array.isArray(doc.livestockTypes) && doc.livestockTypes.length > 0
-        ? doc.livestockTypes.join(', ')
-        : (doc.specialty || 'Mifugo yote');
-      lines.push(
-        `${idx + 1}. ${doc.fullName || 'Mtaalamu wa Mifugo'} (${doc.professionalTitle || 'Daktari wa Mifugo'})\n` +
-        `   - Hali ya Uhakiki: ${verifLabel}\n` +
-        `   - Utaalamu/Mifugo: ${livestockTypesStr}\n` +
-        `   - Mahali: ${doc.district ? doc.district + ', ' : ''}${doc.region || 'Tanzania'}\n` +
-        `   - Upatikanaji: ${doc.availability === 'available' ? 'Yupo Leo' : 'Kwa Miadi'} | Dharura 24/7: ${doc.emergencyAvailability ? 'Ndio' : 'Hapana'}\n` +
-        `   - Simu: ${doc.phone || 'Haipo'} | WhatsApp: ${doc.whatsapp || 'Haipo'}`
-      );
-    });
-  } else {
-    lines.push(`\nTAHADHARI KALI (STRICT ZERO HALLUCINATION):`);
-    lines.push(`KWA SASA HAKUNA DAKTARI ALIYESAJILIWA KWENYE MFUMO WA UFUGAJI UPDATE.`);
-    lines.push(`- KAMWE USIBUNI au kutaja jina la daktari yeyote kutoka nje ya Ufugaji Update.`);
-    lines.push(`- Eleza wazi na moja kwa moja kwamba kwa sasa hakuna daktari au mtaalamu aliyesajiliwa kwenye mfumo wa Ufugaji Update.`);
-    lines.push(`- Mshauri mfugaji kuwasiliana na Afisa Ugani wa kata au wilaya yake, au kufika kituo cha mifugo kilicho karibu kwa msaada wa haraka.`);
+  lines.push(`--- [DAKTARI MTAANI KWAKO / V2.1 DIRECTORY_HANDOFF_ONLY (Generic Navigation Guidance)] ---`);
+  lines.push(`Nia Iliyotambuliwa (Intent): ${daktariResult.intent}`);
+  if (daktariResult.query.livestockType) {
+    lines.push(`Mifugo Iliyotajwa: ${daktariResult.query.livestockType}`);
   }
-
-  lines.push(`\nILANI YA USALAMA NA FARAGHA YA DAKTARI:`);
-  lines.push(`- Registration ≠ Verification: Usidai mtaalamu amehakikiwa isipokuwa profaili yake inathibitisha VERIFIED.`);
-  lines.push(`- Hakuna Mawasiliano ya Kiotomatiki (Explicit Contact Gate): AI haipigi simu wala kutuma WhatsApp.`);
-  lines.push(`- Faragha ya Mashauriano (Zero Ingestion): Mazungumzo ya faragha ya kitabibu hayaruhusiwi kuingia kwenye muktadha wa AI.`);
+  if (daktariResult.query.region) {
+    lines.push(`Eneo Lililotajwa na Mfugaji: ${daktariResult.query.region}`);
+  }
+  if (daktariResult.query.emergency) {
+    lines.push(`Tahadhari ya Dharura: NDIYO — Himiza msaada wa haraka wa mtaalamu wa mifugo.`);
+  }
+  lines.push(`Mwongozo wa Moduli: ${daktariResult.deterministicExplanationSwahili}`);
+  lines.push(`\nKANUNI KALI YA AI–DAKTARI (DIRECTORY_HANDOFF_ONLY):`);
+  lines.push(`- Daktari Mtaani Kwako (/daktari) ndiyo moduli pekee ya kutafuta na kuvinjari wataalamu wa mifugo.`);
+  lines.push(`- AI HAIRUHUSIWI kutafuta, kuchagua, kupanga, kutaja kwa jina, wala kupendekeza daktari binafsi au "daktari wa karibu".`);
+  lines.push(`- KAMWE usitaje au kubuni majina ya madaktari, kliniki, namba za simu, WhatsApp, anuani, wala kudai mtaalamu amethibitishwa au amelipia.`);
+  lines.push(`- Toa mwongozo salama wa jumla wa ufugaji, eleza lini msaada wa mtaalamu unahitajika, na mwelekeze mtumiaji kufungua **Daktari Mtaani Kwako** kujitafutia mtaalamu mwenyewe.`);
+  lines.push(`- AI haipigi simu, haitumi WhatsApp, wala haishiriki data/picha/video za mfugaji kwa mtaalamu kiotomatiki.`);
 
   const text = lines.join('\n');
   const tokens = Math.ceil(text.length / CHARS_PER_TOKEN_ESTIMATE);
@@ -1130,9 +1108,9 @@ export function extractDaktariContext(
       source: 'DAKTARI',
       provenance: 'MODULE_SOURCE',
       authority: 'REALTIME_MODULE',
-      status: daktariResult.status === 'FOUND' ? 'AVAILABLE' : 'INSUFFICIENT',
+      status: 'AVAILABLE',
       relevance: 'CRITICAL',
-      freshness: 'FRESH',
+      freshness: 'NOT_APPLICABLE',
       sensitivity: 'PUBLIC',
       estimatedTokens: tokens,
       characterCount: text.length,
@@ -1264,14 +1242,15 @@ export function orchestrateAIContext(params: OrchestrationInputParams): {
   const conversationExtract = extractConversationContext(history, 4);
   const imageExtract = extractImageContext(hasBinaryImage || Boolean(imageAttachment), imageAttachment);
   const videoExtract = extractVideoContext(hasBinaryVideo || Boolean(videoAttachment), videoAttachment);
-  // V1.5G: Authoritative Daktari Mtaani Kwako Loop retrieval
-  const daktariResult = getDaktariIntelligenceForAISync({
+  // V2.1 AI–Daktari Policy (Step 1 — DIRECTORY_HANDOFF_ONLY):
+  // AI NEVER queries the professional registry or accepts client-supplied daktariProfiles.
+  // Performs intent detection and generic Daktari Mtaani Kwako handoff guidance only.
+  const daktariResult = buildDaktariDirectoryHandoffForAI({
     question: safeQuestion,
     farmerLocation,
     farmerPrimaryLivestock: needAnalysis.mentionedSpecies[0],
     hasEmergency: Boolean(params.doctorAction?.urgency === 'high' || /dharura|emergency|mahututi/i.test(safeQuestion)),
-    hasMediaWithDistress: Boolean(hasBinaryImage || hasBinaryVideo),
-    existingProfiles: params.daktariProfiles
+    hasMediaWithDistress: Boolean(hasBinaryImage || hasBinaryVideo)
   });
 
   const daktariExtract = extractDaktariContext(daktariResult);
@@ -1661,22 +1640,22 @@ export function orchestrateAIContext(params: OrchestrationInputParams): {
     },
     daktariReadiness: {
       isSupportedInV15A: true,
-      architecturalStatus: 'ACTIVE_V15H_INTEGRATED',
-      schemaVersion: '1.5H',
-      note: 'Phase 4 V1.5H Frozen: Daktari Mtaani Kwako loop is fully integrated. Registration ≠ Verification is strictly enforced and consultation privacy is preserved.'
+      architecturalStatus: 'DIRECTORY_HANDOFF_ONLY',
+      schemaVersion: '2.1',
+      note: 'V2.1 AI–Daktari Policy (DIRECTORY_HANDOFF_ONLY): AI provides general livestock guidance and directs users to Daktari Mtaani Kwako (/daktari). AI never searches, selects, ranks, names, or recommends individual veterinary professionals.'
     }
   };
 
-  // Build Gemini Input Contract Package (Section 30 & V1.5H Frozen Safety Directives)
+  // Build Gemini Input Contract Package (Section 30 & V2.1 AI–Daktari Policy Safety Directives)
   const safetyDirectives = [
-    '1. CHANZO CHA UKWELI NDICHO KINACHOTAWALA (Source Authority Hierarchy): 1. Rekodi za Daftari la Mifugo (Level 1 FACT) -> 2. My Assistant Intelligence (Level 2 DERIVED) -> 3. Gulio la Ufugaji Update (Level 3 FACT ya Sokoni) -> 4. Daktari Mtaani Kwako (Level 4 FACT ya Profaili) -> 5. Mazungumzo (Level 5 Intent/Statements) -> 6. Ushuhuda wa Picha/Video (Level 6 VISUAL OBSERVATION) -> 7. AI Gemini (Level 7 INTERPRETATION ONLY). AI kamwe haibadilishi au kupinga data ya vyanzo vya juu.',
-    '2. FACT LOCKING & ZERO HALLUCINATION: Kamwe usibuni bidhaa za Gulio, bei, wala wauzaji nje ya matokeo ya soko. Ikiwa hakuna daktari aliyesajiliwa kwenye Ufugaji Update katika muktadha (totalMatched: 0 au orodha tupu), eleza wazi na moja kwa moja kuwa KWA SASA HAKUNA DAKTARI ALIYESAJILIWA KWENYE MFUMO WA UFUGAJI UPDATE. KAMWE usitaje, usipendekeze, wala usibuni madaktari kutoka nje ya mfumo au kumbukumbu za mtandao. Mshauri mfugaji kuwasiliana na Afisa Ugani wa serikali wa kata/wilaya yake au kufika kituo cha mifugo kilicho karibu kwa msaada wa moja kwa moja.',
-    '3. HAKUNA UTAMBUZI WA UGONJWA WALA MATIBABU (Medical Safety): Picha, video au mazungumzo havitoi utambuzi thabiti wa ugonjwa wala maelekezo ya dawa/dozi/sindano. Elekeza kwa daktari wa mifugo.',
+    '1. CHANZO CHA UKWELI NDICHO KINACHOTAWALA (Source Authority Hierarchy): 1. Rekodi za Daftari la Mifugo (Level 1 FACT) -> 2. My Assistant Intelligence (Level 2 DERIVED) -> 3. Gulio la Ufugaji Update (Level 3 FACT ya Sokoni) -> 4. Mazungumzo (Level 4 Intent/Statements) -> 5. Ushuhuda wa Picha/Video (Level 5 VISUAL OBSERVATION) -> 6. AI Gemini (Level 6 INTERPRETATION ONLY). Moduli ya Daktari Mtaani Kwako (/daktari) ni chanzo huru cha mtumiaji kujitafutia wataalamu — AI haitafuti wala kuvuta profaili za madaktari.',
+    '2. FACT LOCKING & ZERO DOCTOR RECOMMENDATIONS: Kamwe usibuni bidhaa za Gulio, bei, wala wauzaji nje ya matokeo ya soko. AI HAIRUHUSIWI kutafuta, kuchagua, kupanga, kutaja kwa jina, wala kupendekeza mtaalamu binafsi wa mifugo au "daktari wa karibu". Kamwe usitoe namba za simu, WhatsApp, anuani, wala kudai daktari fulani amethibitishwa au amelipia. Mwelekeze mtumiaji kufungua moduli ya Daktari Mtaani Kwako kujitafutia mwenyewe.',
+    '3. HAKUNA UTAMBUZI WA UGONJWA WALA MATIBABU (Medical Safety): Picha, video au mazungumzo havitoi utambuzi thabiti wa ugonjwa wala maelekezo ya dawa/dozi/sindano. Elekeza mtumiaji kutafuta msaada wa kitaalamu kupitia Daktari Mtaani Kwako.',
     '4. ZUIA MATENDO YA KIOTOMATIKI (Zero Automatic Actions): AI haipigi simu, haitumi WhatsApp, haiagizi bidhaa wala kufanya malipo. Mfugaji lazima achague mwenyewe kwa kubonyeza kitufe.',
     '5. UTENGANISHO WA AFYA NA BIASHARA: Upatikanaji wa dawa sokoni hauruhusiwi kuwa ushauri wa kitatibu wala dawa hazipendekezwi kutibu vifo au magonjwa bila daktari.',
     '6. USHUHUDA WA KUONA (Visual Evidence): Picha na video ni ushuhuda wa kuona tu, siyo rekodi za daftari wala utambuzi wa kitatibu.',
     '7. V1.5H READ-ONLY GUARANTEE: AI inasoma tu data; hairuhusiwi kuandika wala kurekodi matukio mapya kwenye daftari la mifugo au profaili.',
-    '8. DAKTARI MTAANI KWAKO & FARAGHA YA MASHAURIANO: Usajili siyo uthibitisho (Registration ≠ Verification). Madaktari huorodheshwa kwa taarifa zao halisi; AI haipigi simu wala kutuma WhatsApp kiotomatiki, na data za mashauriano ya daktari zinalindwa kwa faragha kamili (Zero Ingestion).',
+    '8. DAKTARI MTAANI KWAKO & FARAGHA YA MASHAURIANO (DIRECTORY_HANDOFF_ONLY): Ugunduzi wa wataalamu unafanyika pekee ndani ya moduli ya Daktari Mtaani Kwako. AI hairuhusiwi kupendekeza mtaalamu binafsi, haipigi simu wala kutuma WhatsApp kiotomatiki, na kamwe haishiriki data/picha/video za mfugaji na mtaalamu yeyote.',
     '9. UTENGANISHO WA FACT, DERIVED, NA INTERPRETATION: Ufafanuzi wa AI kamwe hauingizwi kama rekodi halisi kwenye Daftari la Mifugo, My Assistant, Gulio, au Daktari bila kibali cha mfugaji.',
     '10. ISHARA ZA UAMINIFU WA GULIO (Marketplace Trust Principle): Kila ishara ya uaminifu ni ushahidi wa sifa mahususi zilizorekodiwa (uthibitisho, duka, bei, hisa, eneo, usafirishaji, tathmini). Kamwe usidai muuzaji au bidhaa ni "100% Guaranteed" au "Dhamana Kamili ya Kila Kitu". Data rasmi za mfumo zinashinda maelezo ya maandishi ya muuzaji endapo kuna ukinzani (Structured System Data > Seller Claims). Ikiwa taarifa haipo, eleza wazi haijawekwa bila kubuni.'
   ];

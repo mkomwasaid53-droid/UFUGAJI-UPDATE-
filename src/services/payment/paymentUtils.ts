@@ -191,6 +191,22 @@ export function generateSellerPaymentExternalId(paymentIntentIdOrSuffix?: string
   return `UFUGAJI_SELLER_PREMIUM_${timestamp}_${randomSuffix}`;
 }
 
+/**
+ * Generates an internal unique external ID for Corporate Campaign Invoice payments (Phase 5).
+ * Format: UFUGAJI_CORP_AD_<invoiceIdOrUniqueSuffix>
+ * Strictly isolates corporate advertising invoice payments from AI Premium and Seller Monetization.
+ */
+export function generateCorporateCampaignPaymentExternalId(invoiceIdOrSuffix?: string): string {
+  if (invoiceIdOrSuffix) {
+    const cleanId = invoiceIdOrSuffix.replace(/^(inv_cmp_|inv_|pay_)/, '');
+    return `UFUGAJI_CORP_AD_${cleanId}`;
+  }
+  const timestamp = Date.now();
+  const randomSuffix = Math.random().toString(36).substring(2, 8).toUpperCase();
+  return `UFUGAJI_CORP_AD_${timestamp}_${randomSuffix}`;
+}
+
+
 
 
 

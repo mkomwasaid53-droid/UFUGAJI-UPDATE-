@@ -15,9 +15,8 @@ import crypto from 'crypto';
 import { CorporateCampaign } from '../../types/corporateCampaign';
 import { adPlacementRegistry } from './adPlacementRegistry';
 import { corporateCampaignService } from './corporateCampaignService';
+import { getPersistentAdminTicketSecret } from './campaignStorageConfig';
 
-// Secret key for short-lived admin preview tickets (server-side only)
-const TICKET_SECRET = process.env.ADMIN_PREVIEW_SECRET || crypto.randomBytes(32).toString('hex');
 const TICKET_TTL_MS = 60 * 60 * 1000; // 1 hour ticket validity
 const TEMP_UPLOAD_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours TTL for temporary uploads
 
@@ -164,7 +163,8 @@ export class CampaignStoragePrivacyService {
   public generateAdminPreviewTicket(storagePath: string, adminActor: string): string {
     const expires = Date.now() + TICKET_TTL_MS;
     const payload = `${storagePath}|${adminActor}|${expires}`;
-    const signature = crypto.createHmac('sha256', TICKET_SECRET).update(payload).digest('hex');
+    const secret = getPersistentAdminTicketSecret();
+    const signature = crypto.createHmac('sha256', secret).update(payload).digest('hex');
     const tokenData = Buffer.from(JSON.stringify({ storagePath, adminActor, expires, signature })).toString('base64url');
     return tokenData;
   }
@@ -177,33 +177,68 @@ export class CampaignStoragePrivacyService {
     adminActor?: string;
     storagePath?: string;
     error?: string;
+    code?: 'VALID' | 'INVALID_PREVIEW_TICKET' | 'PREVIEW_TICKET_EXPIRED';
   } {
     try {
+      if (!ticket || typeof ticket !== 'string') {
+        return {
+          isValid: false,
+          error: 'Tiketi ya hakikisho inahitajika.',
+          code: 'INVALID_PREVIEW_TICKET'
+        };
+      }
+
       const raw = Buffer.from(ticket, 'base64url').toString('utf8');
       const data = JSON.parse(raw);
 
       if (!data || !data.storagePath || !data.adminActor || !data.expires || !data.signature) {
-        return { isValid: false, error: 'Tiketi ya hakikisho haina muundo sahihi.' };
+        return {
+          isValid: false,
+          error: 'Tiketi ya hakikisho haina muundo sahihi (Invalid ticket structure).',
+          code: 'INVALID_PREVIEW_TICKET'
+        };
       }
 
       if (Date.now() > data.expires) {
-        return { isValid: false, error: 'Tiketi ya hakikisho imekwisha muda wake (Expired ticket).' };
+        return {
+          isValid: false,
+          error: 'Tiketi ya hakikisho imekwisha muda wake (Expired preview ticket).',
+          code: 'PREVIEW_TICKET_EXPIRED'
+        };
       }
 
       if (expectedStoragePath && expectedStoragePath !== data.storagePath) {
-        return { isValid: false, error: 'Tiketi haiendani na njia ya faili iliyoombwa.' };
+        return {
+          isValid: false,
+          error: 'Tiketi haiendani na njia ya faili iliyoombwa (Storage path mismatch).',
+          code: 'INVALID_PREVIEW_TICKET'
+        };
       }
 
       const expectedPayload = `${data.storagePath}|${data.adminActor}|${data.expires}`;
-      const expectedSig = crypto.createHmac('sha256', TICKET_SECRET).update(expectedPayload).digest('hex');
+      const secret = getPersistentAdminTicketSecret();
+      const expectedSig = crypto.createHmac('sha256', secret).update(expectedPayload).digest('hex');
 
       if (crypto.timingSafeEqual(Buffer.from(data.signature, 'hex'), Buffer.from(expectedSig, 'hex'))) {
-        return { isValid: true, adminActor: data.adminActor, storagePath: data.storagePath };
+        return {
+          isValid: true,
+          adminActor: data.adminActor,
+          storagePath: data.storagePath,
+          code: 'VALID'
+        };
       }
 
-      return { isValid: false, error: 'Sahihi ya kidijitali ya tiketi si sahihi.' };
+      return {
+        isValid: false,
+        error: 'Sahihi ya kidijitali ya tiketi si sahihi (Invalid preview ticket signature).',
+        code: 'INVALID_PREVIEW_TICKET'
+      };
     } catch {
-      return { isValid: false, error: 'Imeshindwa kusoma tiketi ya hakikisho.' };
+      return {
+        isValid: false,
+        error: 'Imeshindwa kusoma tiketi ya hakikisho.',
+        code: 'INVALID_PREVIEW_TICKET'
+      };
     }
   }
 

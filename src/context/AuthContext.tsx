@@ -429,25 +429,57 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error('Hujaingia kwenye mfumo');
     }
 
+    // Security check: ordinary users cannot modify role or admin authorization fields via saveProfile
+    const rawAny = updatedData as Record<string, any>;
+    if (
+      rawAny.role !== undefined ||
+      rawAny.isAdmin !== undefined ||
+      rawAny.admin !== undefined ||
+      rawAny.customClaims !== undefined ||
+      rawAny.permissions !== undefined ||
+      rawAny.isSuperAdmin !== undefined ||
+      rawAny.disabled !== undefined ||
+      rawAny.isSuspended !== undefined
+    ) {
+      throw new Error('Huruhusiwi kubadilisha mamlaka ya usalama au role kupitia saveProfile.');
+    }
+
     const now = new Date().toISOString();
     const userDocRef = doc(db, 'users', currentUser.uid);
 
-    // Prepare unified payload (Never overwrite role unless explicitly authorized)
+    // Prepare strictly allowlisted profile payload (never overwrites role or auth fields)
     const payload: Partial<UserProfile> = {
-      ...updatedData,
       uid: currentUser.uid,
       email: currentUser.email || userProfile?.email || '',
       updatedAt: now,
     };
 
-    if (updatedData.displayName) {
-      payload.name = updatedData.displayName;
+    if (typeof updatedData.displayName === 'string') {
+      payload.displayName = updatedData.displayName.trim();
+      payload.name = updatedData.displayName.trim();
+    } else if (typeof updatedData.name === 'string') {
+      payload.name = updatedData.name.trim();
+      payload.displayName = updatedData.name.trim();
     }
-    if (updatedData.location) {
-      payload.region = updatedData.location;
+
+    if (typeof updatedData.phone === 'string') {
+      payload.phone = updatedData.phone.trim();
     }
-    if (updatedData.mainLivestock && updatedData.mainLivestock.length > 0) {
+
+    if (typeof updatedData.location === 'string') {
+      payload.location = updatedData.location.trim();
+      payload.region = updatedData.location.trim();
+    } else if (typeof updatedData.region === 'string') {
+      payload.region = updatedData.region.trim();
+    }
+
+    if (Array.isArray(updatedData.mainLivestock) && updatedData.mainLivestock.length > 0) {
+      payload.mainLivestock = updatedData.mainLivestock;
       payload.farmingType = updatedData.mainLivestock[0];
+    }
+
+    if (Array.isArray(updatedData.livestockTypes) && updatedData.livestockTypes.length > 0) {
+      payload.livestockTypes = updatedData.livestockTypes;
     }
 
     // Save back to /users/{currentUser.uid} in Firestore
@@ -504,6 +536,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const updateUserRole = async (newRole: UserRole) => {
     if (!currentUser) return;
+    // Security invariant: users can NEVER promote their own role to 'admin' or mutate role from client
+    if (newRole === 'admin' || userProfile?.role !== 'admin') {
+      throw new Error('Huruhusiwi kujipandisha cheo kuwa Msimamizi (admin role self-promotion forbidden).');
+    }
     try {
       const userDocRef = doc(db, 'users', currentUser.uid);
       const now = new Date().toISOString();
@@ -518,8 +554,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const role = userProfile?.role || (currentUser?.email === 'mkomwasaid53@gmail.com' ? 'admin' : (currentUser ? 'farmer' : null));
-  const isAdmin = role === 'admin' || (currentUser?.email?.toLowerCase() === 'mkomwasaid53@gmail.com') || (userProfile?.email?.toLowerCase() === 'mkomwasaid53@gmail.com');
+  const isVerifiedBootstrapAdmin =
+    currentUser?.email?.toLowerCase() === 'mkomwasaid53@gmail.com' &&
+    currentUser?.emailVerified === true;
+  const role = userProfile?.role || (isVerifiedBootstrapAdmin ? 'admin' : (currentUser ? 'farmer' : null));
+  const isAdmin = role === 'admin' || isVerifiedBootstrapAdmin;
 
   // Deterministic Seller Capability Check:
   // Seller capability is active if sellerProfile exists and has a businessName/location

@@ -14,6 +14,7 @@ export interface ApiResponse<T = any> {
   status: number;
   data: T | null;
   error: string | null;
+  code?: string | null;
   contentType: string;
 }
 
@@ -44,17 +45,19 @@ export async function parseApiResponse<T = any>(res: Response): Promise<ApiRespo
   if (contentType.includes('application/json')) {
     try {
       const data = await res.json();
+      const code = data?.code || null;
       if (!res.ok) {
         const errorMsg = data?.error || data?.message || `Seva imerejesha hitilafu (HTTP ${status}).`;
-        return { ok: false, status, data, error: errorMsg, contentType };
+        return { ok: false, status, data, error: errorMsg, code, contentType };
       }
-      return { ok: true, status, data, error: null, contentType };
+      return { ok: true, status, data, error: null, code, contentType };
     } catch {
       return {
         ok: false,
         status,
         data: null,
         error: `Hitilafu ya kusoma muundo wa JSON kutoka kwenye seva (HTTP ${status}).`,
+        code: 'INVALID_JSON_RESPONSE',
         contentType
       };
     }

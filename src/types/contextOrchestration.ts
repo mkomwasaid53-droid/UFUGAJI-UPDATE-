@@ -199,13 +199,16 @@ export interface MarketplaceContextData {
 }
 
 /**
- * Architectural Readiness for Daktari Context (Section 11 & 25)
- * Prepared to accommodate future Daktari context without executing actions in V1.5A.
+ * Generic Daktari Directory Handoff Context (V2.1 DIRECTORY_HANDOFF_ONLY).
+ * Carries only non-identifying navigation/handoff guidance — never individual professionals.
  */
 export interface DaktariContextData {
   searchIntent?: string;
   specialty?: string;
   location?: string;
+  directoryRoute?: '/daktari';
+  policyMode?: 'DIRECTORY_HANDOFF_ONLY';
+  /** @deprecated V2.1 AI–Daktari Policy: Always 0/omitted. AI never queries or counts registry professionals. */
   verifiedDoctorsAvailable?: number;
   note: string;
 }
@@ -266,7 +269,11 @@ export interface AIContextBundle {
   // Architectural Readiness & Integration for Daktari Mtaani Kwako
   daktariReadiness: {
     isSupportedInV15A: boolean;
-    architecturalStatus: 'ACTIVE_V15G_INTEGRATED' | 'ACTIVE_V15H_INTEGRATED' | 'READY_FOR_FUTURE_EXPANSION';
+    architecturalStatus:
+      | 'DIRECTORY_HANDOFF_ONLY'
+      | 'ACTIVE_V15G_INTEGRATED'
+      | 'ACTIVE_V15H_INTEGRATED'
+      | 'READY_FOR_FUTURE_EXPANSION';
     schemaVersion: string;
     note: string;
   };
@@ -327,7 +334,6 @@ export interface OrchestrationInputParams {
   historyQuestionResult?: HistoryQuestionResult;
   marketplaceIntent?: any;
   visualMarketplaceIntent?: VisualMarketplaceIntentResult;
-  daktariProfiles?: import('./aiDaktariLoop').DaktariContextProfile[];
   doctorAction?: any;
   maxTokenBudget?: number;
 }

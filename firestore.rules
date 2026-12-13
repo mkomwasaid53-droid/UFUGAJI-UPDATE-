@@ -12,28 +12,100 @@ service cloud.firestore {
       return request.auth != null && request.auth.uid == userId;
     }
     
-    // Helper function to check if user is admin safely
+    // Helper function to check if user is admin safely (verified custom claims, verified bootstrap admin email, or server-provisioned admin doc)
     function isAdmin() {
       return request.auth != null && (
-        ('email' in request.auth.token && request.auth.token.email == 'mkomwasaid53@gmail.com') ||
+        ('admin' in request.auth.token && request.auth.token.admin == true) ||
+        ('role' in request.auth.token && request.auth.token.role == 'admin') ||
+        ('email' in request.auth.token &&
+         request.auth.token.email == 'mkomwasaid53@gmail.com' &&
+         request.auth.token.get('email_verified', false) == true) ||
         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('disabled', false) != true &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isSuspended', false) != true)
       );
     }
 
     // Users collection & explicitly defined subcollections (Inventory completed; arbitrary wildcard removed)
+    // Hardened against client-side role self-promotion and privilege field tampering.
+    // Only trusted server-side administrative processes may grant or revoke 'admin' roles.
     match /users/{userId} {
       allow read: if isAuthenticated();
-      // Users cannot elevate their own role to 'admin'
       allow create: if isAuthenticated() && (
-        (request.auth.uid == userId &&
-          (!('role' in request.resource.data) || request.resource.data.role != 'admin')) ||
-        isAdmin()
+        (
+          request.auth.uid == userId &&
+          (!('role' in request.resource.data) || request.resource.data.role in ['farmer', 'pro', 'vet', 'seller']) &&
+          request.resource.data.get('role', 'farmer') != 'admin' &&
+          request.resource.data.get('disabled', false) != true &&
+          request.resource.data.get('isSuspended', false) != true &&
+          !request.resource.data.keys().hasAny([
+            'isAdmin',
+            'admin',
+            'customClaims',
+            'permissions',
+            'isSuperAdmin',
+            'adminGrantedBy',
+            'adminGrantedAt',
+            'verifiedByAdminUid'
+          ])
+        ) ||
+        (
+          isAdmin() &&
+          (
+            request.resource.data.get('role', 'farmer') != 'admin' ||
+            (userId == 'admin_mkomwasaid53' &&
+             'email' in request.auth.token &&
+             request.auth.token.email == 'mkomwasaid53@gmail.com' &&
+             request.auth.token.get('email_verified', false) == true)
+          ) &&
+          !request.resource.data.keys().hasAny([
+            'isAdmin',
+            'admin',
+            'customClaims',
+            'permissions',
+            'isSuperAdmin'
+          ])
+        )
       );
       allow update: if isAuthenticated() && (
-        (request.auth.uid == userId &&
-          (!('role' in request.resource.data) || request.resource.data.role == resource.data.get('role', 'farmer'))) ||
-        isAdmin()
+        (
+          request.auth.uid == userId &&
+          (!('role' in request.resource.data) || request.resource.data.role == resource.data.get('role', 'farmer')) &&
+          request.resource.data.get('role', 'farmer') != 'admin' &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'role',
+            'isAdmin',
+            'admin',
+            'customClaims',
+            'permissions',
+            'isSuperAdmin',
+            'adminGrantedBy',
+            'adminGrantedAt',
+            'disabled',
+            'isSuspended',
+            'email',
+            'uid',
+            'emailVerified',
+            'verifiedByAdminUid'
+          ])
+        ) ||
+        (
+          isAdmin() &&
+          (
+            request.resource.data.get('role', 'farmer') != 'admin' ||
+            resource.data.get('role', '') == 'admin'
+          ) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'isAdmin',
+            'admin',
+            'customClaims',
+            'permissions',
+            'isSuperAdmin',
+            'adminGrantedBy',
+            'adminGrantedAt'
+          ])
+        )
       );
       allow delete: if isAdmin();
 
@@ -94,15 +166,65 @@ service cloud.firestore {
         }
       }
 
-      // Professional Profile public subcollection
+      // Professional Profile subcollection (V2.1 Phase 1B Hardened: No public read, no self-verification or active registration grant)
       match /professionalProfile/profile {
-        allow read: if true;
-        allow write: if isAuthenticated() && (request.auth.uid == userId || isAdmin());
+        allow read: if isOwner(userId) || isAdmin();
+        allow create: if isAdmin() || (
+          isOwner(userId) &&
+          request.resource.data.get('uid', userId) == userId &&
+          request.resource.data.get('verificationStatus', 'unverified') == 'unverified' &&
+          request.resource.data.get('registrationStatus', 'registered') in ['not_registered', 'registered'] &&
+          !('registryVerificationStatus' in request.resource.data) &&
+          !('registryRegistrationStatus' in request.resource.data) &&
+          !('verificationAuthority' in request.resource.data) &&
+          !('authorityRegistrationNumber' in request.resource.data) &&
+          !('verifiedByAdminUid' in request.resource.data) &&
+          (!('verifiedAt' in request.resource.data) || request.resource.data.verifiedAt == null) &&
+          !('verificationExpiryDate' in request.resource.data) &&
+          !('verificationEvidenceStatus' in request.resource.data) &&
+          (!('adminVerificationNotes' in request.resource.data) || request.resource.data.adminVerificationNotes == null) &&
+          request.resource.data.get('publicVerificationBadge', false) == false
+        );
+        allow update: if isAdmin() || (
+          isOwner(userId) &&
+          resource != null &&
+          request.resource.data.get('uid', userId) == userId &&
+          request.resource.data.get('verificationStatus', 'unverified') == resource.data.get('verificationStatus', 'unverified') &&
+          !(request.resource.data.get('verificationStatus', 'unverified') in ['verified', 'VERIFIED']) &&
+          request.resource.data.get('registrationStatus', 'registered') == resource.data.get('registrationStatus', 'registered') &&
+          !(request.resource.data.get('registrationStatus', 'registered') in ['active', 'ACTIVE']) &&
+          request.resource.data.get('registryVerificationStatus', null) == resource.data.get('registryVerificationStatus', null) &&
+          request.resource.data.get('registryRegistrationStatus', null) == resource.data.get('registryRegistrationStatus', null) &&
+          request.resource.data.get('verificationAuthority', null) == resource.data.get('verificationAuthority', null) &&
+          request.resource.data.get('authorityRegistrationNumber', null) == resource.data.get('authorityRegistrationNumber', null) &&
+          request.resource.data.get('verifiedByAdminUid', null) == resource.data.get('verifiedByAdminUid', null) &&
+          request.resource.data.get('verifiedAt', null) == resource.data.get('verifiedAt', null) &&
+          request.resource.data.get('verificationExpiryDate', null) == resource.data.get('verificationExpiryDate', null) &&
+          request.resource.data.get('verificationEvidenceStatus', null) == resource.data.get('verificationEvidenceStatus', null) &&
+          request.resource.data.get('adminVerificationNotes', null) == resource.data.get('adminVerificationNotes', null) &&
+          request.resource.data.get('publicVerificationBadge', false) == false
+        );
+        allow delete: if isAdmin();
       }
 
-      // Professional Credentials (strictly private: owner + admin only)
+      // Professional Credentials (Strictly private: owner + admin read only; owner cannot write governance decisions)
       match /professionalProfile/credentials {
-        allow read, write: if isAuthenticated() && (request.auth.uid == userId || isAdmin());
+        allow read: if isOwner(userId) || isAdmin();
+        allow create, update: if isAdmin() || (
+          isOwner(userId) &&
+          request.resource.data.get('uid', userId) == userId &&
+          !('verificationStatus' in request.resource.data) &&
+          !('registrationStatus' in request.resource.data) &&
+          !('registryVerificationStatus' in request.resource.data) &&
+          !('registryRegistrationStatus' in request.resource.data) &&
+          !('verificationAuthority' in request.resource.data) &&
+          !('authorityRegistrationNumber' in request.resource.data) &&
+          !('verifiedByAdminUid' in request.resource.data) &&
+          !('verifiedAt' in request.resource.data) &&
+          !('verificationExpiryDate' in request.resource.data) &&
+          !('verificationEvidenceStatus' in request.resource.data)
+        );
+        allow delete: if false;
       }
 
       // Seller Profile info (publicly readable for marketplace buyers; writable by owner & admin)
@@ -208,11 +330,98 @@ service cloud.firestore {
       allow update, delete: if isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
     }
 
-    // Public Livestock & Veterinary Professionals Directory (Daktari Mtaani Kwako)
+    // Livestock & Veterinary Professionals Registry (Daktari Mtaani Kwako V2.1 Phase 1B Final Corrective)
+    // - Direct public reads permitted ONLY when ALL fail-closed eligibility conditions hold:
+    //   1. verificationStatus == 'VERIFIED' (uppercase only; legacy lowercase bypass removed)
+    //   2. registrationStatus == 'ACTIVE'
+    //   3. Canonical recordClassification == 'STANDARD_REGISTRY' and no demo alias / demo ID pattern
+    //   4. No restriction, suspension, rejection, or archive flags
+    //   5. Mandatory authorityStatus == 'ACTIVE' on the professional record (no default 'ACTIVE' fallback)
+    //   6. Valid category-specific verificationAuthority AND the corresponding /verificationAuthorities/{authorityCode}
+    //      document MUST exist and have status == 'ACTIVE' (no fail-open when authority doc is missing)
+    //   7. Non-empty authorityRegistrationNumber and verifiedByAdminUid
+    //   8. Single canonical expiry field: verificationExpiryDate MUST be present, MUST be a Firestore timestamp,
+    //      and MUST satisfy verificationExpiryDate > request.time (no verificationExpiryTimeMs fallback;
+    //      if verificationExpiryTimeMs is also present and conflicts with verificationExpiryDate, read is denied).
+    //   (Category-specific missing-expiry exceptions are evaluated exclusively via server-mediated API).
+    // - Denies all direct client creation, updates, and deletions (managed exclusively via /api/admin/daktari/*).
     match /professionals/{professionalId} {
+      allow read: if isAdmin() || (
+        resource != null &&
+        resource.data.get('verificationStatus', '') == 'VERIFIED' &&
+        resource.data.get('registrationStatus', '') == 'ACTIVE' &&
+        resource.data.get('recordClassification', '') == 'STANDARD_REGISTRY' &&
+        resource.data.get('isDemoRecord', false) != true &&
+        resource.data.get('isDemo', false) != true &&
+        resource.data.get('recordOrigin', 'STANDARD_REGISTRY') == 'STANDARD_REGISTRY' &&
+        resource.data.get('recordSource', 'STANDARD_REGISTRY') == 'STANDARD_REGISTRY' &&
+        resource.data.get('source', 'STANDARD_REGISTRY') == 'STANDARD_REGISTRY' &&
+        !professionalId.matches('^(demo_vet_|demo_|vet-|test_vet_|sample_vet_).*') &&
+        resource.data.get('isRestricted', false) != true &&
+        resource.data.get('isSuspended', false) != true &&
+        resource.data.get('isRejected', false) != true &&
+        resource.data.get('isArchived', false) != true &&
+        resource.data.get('suspensionReason', null) == null &&
+        resource.data.get('rejectionReason', null) == null &&
+        'authorityStatus' in resource.data &&
+        resource.data.authorityStatus == 'ACTIVE' &&
+        'verificationAuthority' in resource.data &&
+        resource.data.verificationAuthority is string &&
+        (
+          (resource.data.get('professionalCategory', '') == 'VETERINARIAN' &&
+           resource.data.verificationAuthority == 'STATUTORY_VETERINARY_COUNCIL') ||
+          (resource.data.get('professionalCategory', '') == 'ANIMAL_HEALTH_PARAPROFESSIONAL' &&
+           resource.data.verificationAuthority in ['PARAPROFESSIONAL_REGULATORY_AUTHORITY', 'LGA_LIVESTOCK_EXTENSION_OFFICE']) ||
+          (resource.data.get('professionalCategory', '') == 'LIVESTOCK_EXTENSION_OFFICER' &&
+           resource.data.verificationAuthority in ['MINISTRY_LIVESTOCK_EXTENSION_AUTHORITY', 'LGA_LIVESTOCK_EXTENSION_OFFICE'])
+        ) &&
+        exists(/databases/$(database)/documents/verificationAuthorities/$(resource.data.verificationAuthority)) &&
+        get(/databases/$(database)/documents/verificationAuthorities/$(resource.data.verificationAuthority)).data.get('status', '') == 'ACTIVE' &&
+        (
+          !('applicableCategories' in get(/databases/$(database)/documents/verificationAuthorities/$(resource.data.verificationAuthority)).data) ||
+          (
+            get(/databases/$(database)/documents/verificationAuthorities/$(resource.data.verificationAuthority)).data.applicableCategories is list &&
+            resource.data.professionalCategory in get(/databases/$(database)/documents/verificationAuthorities/$(resource.data.verificationAuthority)).data.applicableCategories
+          )
+        ) &&
+        resource.data.get('authorityRegistrationNumber', '') is string &&
+        resource.data.authorityRegistrationNumber.size() > 0 &&
+        resource.data.get('verifiedByAdminUid', '') is string &&
+        resource.data.verifiedByAdminUid.size() > 0 &&
+        'verificationExpiryDate' in resource.data &&
+        resource.data.verificationExpiryDate is timestamp &&
+        resource.data.verificationExpiryDate > request.time &&
+        (
+          !('verificationExpiryTimeMs' in resource.data) ||
+          resource.data.verificationExpiryTimeMs == null ||
+          (
+            resource.data.verificationExpiryTimeMs is int &&
+            resource.data.verificationExpiryTimeMs > request.time.toMillis() &&
+            resource.data.verificationExpiryTimeMs == resource.data.verificationExpiryDate.toMillis()
+          )
+        )
+      );
+      allow create, update, delete: if false;
+    }
+
+    // Verification Authorities Configuration (V2.1 Phase 1B Corrective)
+    match /verificationAuthorities/{authorityCode} {
       allow read: if true;
-      allow create, update: if isAuthenticated() && (request.auth.uid == professionalId || isAdmin());
-      allow delete: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Private Professional Registry Credentials & Evidence Metadata (V2.1 Phase 1B)
+    // Never publicly readable; server-side writes only.
+    match /professionalCredentials/{professionalId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Append-Only Professional Registry Audit Log (V2.1 Phase 1B)
+    // Strictly server-written; clients cannot create, modify, or delete audit events.
+    match /professionalRegistryAudits/{auditEventId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
     }
 
     // Marketplace Reviews & Reputation (V1.6F Marketplace Trust)
@@ -389,7 +598,7 @@ service cloud.firestore {
       allow list: if isAuthenticated() && (
         resource.data.recipientUserId == request.auth.uid ||
         resource.data.recipientUserId == 'ADMIN_GROUP' ||
-        ('email' in request.auth.token && request.auth.token.email == 'mkomwasaid53@gmail.com')
+        isAdmin()
       );
       // Notifications creation is authoritative: admin or self-notification only
       allow create: if isAuthenticated() && (
@@ -946,9 +1155,117 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
-    // Corporate Campaigns Management (V1.0 - Admin Only, Drafts Never Public)
+    // Corporate Campaigns Management (Admin Only, Public Delivery Globally Disabled)
     match /corporateCampaigns/{campaignId} {
       allow read, write: if isAdmin();
+    }
+
+    // Corporate Campaign Audits (Append-Only Admin Read, Server-Authoritative Write Only)
+    // Clients cannot edit or delete audit logs.
+    match /corporateCampaignAudits/{auditId} {
+      allow read: if isAdmin();
+      allow write: if false; // Accessible only via server-authoritative admin actions
+    }
+
+    // Corporate Campaign Tracking & Limits (Phase 3 - Server-Authoritative Only)
+    // Separate from governance audit trail; clients cannot forge, edit, or delete tracking events.
+    match /corporateCampaignImpressions/{eventId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /corporateCampaignClicks/{eventId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /corporateCampaignLimits/{configId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Corporate Campaign Consumed Tracking Tokens (Phase 3/Final - Server-Authoritative Anti-Replay Index)
+    match /corporateCampaignConsumedTokens/{tokenId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Corporate Campaign Monetization, Invoices, Settlement Ledger & Financial Audits (Phase 5 - Server-Authoritative Only)
+    // Clients cannot create, spoof, edit, or delete pricing, invoices, settlement ledger entries, or financial audit logs.
+    match /corporateCampaignPricing/{configId} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+    match /corporateCampaignInvoices/{invoiceId} {
+      allow read: if isAdmin() || (
+        isAuthenticated() && resource != null && resource.data.advertiserOwnerUid == request.auth.uid
+      );
+      allow write: if false;
+    }
+
+    match /corporateCampaignSettlementLedger/{entryId} {
+      allow read: if isAdmin() || (
+        isAuthenticated() && resource != null && resource.data.advertiserOwnerUid == request.auth.uid
+      );
+      allow write: if false;
+    }
+
+    match /corporateCampaignFinancialAudits/{auditId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Corporate Campaign Separate Release Gate Record (Final Release Readiness - Admin Read, Server-Authoritative Write)
+    match /corporateCampaignReleaseGate/{gateId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Staging Environment Namespace Isolation (Ensures staging tests never touch production records)
+    match /staging_corporateCampaigns/{campaignId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /staging_corporateCampaignAudits/{auditId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /staging_corporateCampaignImpressions/{eventId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /staging_corporateCampaignClicks/{eventId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /staging_corporateCampaignLimits/{configId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /staging_corporateCampaignConsumedTokens/{tokenId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /staging_corporateCampaignPricing/{configId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /staging_corporateCampaignInvoices/{invoiceId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /staging_corporateCampaignSettlementLedger/{entryId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /staging_corporateCampaignFinancialAudits/{auditId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /staging_corporateCampaignReleaseGate/{gateId} {
+      allow read: if isAdmin();
+      allow write: if false;
     }
   }
 }

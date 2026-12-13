@@ -97,8 +97,13 @@ export function verifyAuthoritativePlacementAdmin(
             return true;
           }
         }
-      } else if (token.startsWith('admin_mock_token_') || token.startsWith('mock_admin_token') || token.startsWith('admin_token_')) {
-        // Backward-compatible fallback for admin mock tokens
+      } else if (
+        nodeEnv !== 'production' &&
+        (token.startsWith('admin_mock_token_') ||
+          token.startsWith('mock_admin_token') ||
+          token.startsWith('admin_token_'))
+      ) {
+        // Backward-compatible fallback for admin mock tokens in non-production environments ONLY
         return true;
       }
     } catch {}

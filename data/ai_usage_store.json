@@ -1,6 +1,6 @@
 {
   "version": "V1.8E",
-  "updatedAt": "2026-10-16T12:04:10.392Z",
+  "updatedAt": "2026-12-13T10:15:19.639Z",
   "userSummaries": [
     [
       "m2gGJH0ZLsRczys8dtlq0PmE85I3",
@@ -2617,6 +2617,96 @@
       {
         "userId": "v19e_user_1792152250354",
         "lifetimeTextQueries": 15,
+        "lifetimeMediaQueries": 0,
+        "lifetimeFreeAllowanceUsed": 10,
+        "lifetimeAdRewardsGranted": 5,
+        "lifetimeAdRewardsUsed": 0,
+        "lifetimePremiumQueries": 0,
+        "lifetimeCacheHits": 0,
+        "currentFreeAllowanceRemaining": 0,
+        "currentAdRewardRemaining": 5,
+        "activeEntitlement": "FREE_TIER",
+        "premiumPackage": null,
+        "premiumExpiresAt": null
+      }
+    ],
+    [
+      "v19e_user_1797148400220",
+      {
+        "userId": "v19e_user_1797148400220",
+        "lifetimeTextQueries": 15,
+        "lifetimeMediaQueries": 0,
+        "lifetimeFreeAllowanceUsed": 10,
+        "lifetimeAdRewardsGranted": 5,
+        "lifetimeAdRewardsUsed": 0,
+        "lifetimePremiumQueries": 0,
+        "lifetimeCacheHits": 0,
+        "currentFreeAllowanceRemaining": 0,
+        "currentAdRewardRemaining": 5,
+        "activeEntitlement": "FREE_TIER",
+        "premiumPackage": null,
+        "premiumExpiresAt": null
+      }
+    ],
+    [
+      "web_gam_user_1797148421950",
+      {
+        "userId": "web_gam_user_1797148421950",
+        "lifetimeTextQueries": 12,
+        "lifetimeMediaQueries": 0,
+        "lifetimeFreeAllowanceUsed": 10,
+        "lifetimeAdRewardsGranted": 5,
+        "lifetimeAdRewardsUsed": 0,
+        "lifetimePremiumQueries": 0,
+        "lifetimeCacheHits": 0,
+        "currentFreeAllowanceRemaining": 0,
+        "currentAdRewardRemaining": 5,
+        "activeEntitlement": "FREE_TIER",
+        "premiumPackage": null,
+        "premiumExpiresAt": null
+      }
+    ],
+    [
+      "web_gam_user_1797148478601",
+      {
+        "userId": "web_gam_user_1797148478601",
+        "lifetimeTextQueries": 12,
+        "lifetimeMediaQueries": 0,
+        "lifetimeFreeAllowanceUsed": 10,
+        "lifetimeAdRewardsGranted": 5,
+        "lifetimeAdRewardsUsed": 0,
+        "lifetimePremiumQueries": 0,
+        "lifetimeCacheHits": 0,
+        "currentFreeAllowanceRemaining": 0,
+        "currentAdRewardRemaining": 5,
+        "activeEntitlement": "FREE_TIER",
+        "premiumPackage": null,
+        "premiumExpiresAt": null
+      }
+    ],
+    [
+      "web_gam_user_1797152520648",
+      {
+        "userId": "web_gam_user_1797152520648",
+        "lifetimeTextQueries": 12,
+        "lifetimeMediaQueries": 0,
+        "lifetimeFreeAllowanceUsed": 10,
+        "lifetimeAdRewardsGranted": 5,
+        "lifetimeAdRewardsUsed": 0,
+        "lifetimePremiumQueries": 0,
+        "lifetimeCacheHits": 0,
+        "currentFreeAllowanceRemaining": 0,
+        "currentAdRewardRemaining": 5,
+        "activeEntitlement": "FREE_TIER",
+        "premiumPackage": null,
+        "premiumExpiresAt": null
+      }
+    ],
+    [
+      "web_gam_user_1797156919527",
+      {
+        "userId": "web_gam_user_1797156919527",
+        "lifetimeTextQueries": 12,
         "lifetimeMediaQueries": 0,
         "lifetimeFreeAllowanceUsed": 10,
         "lifetimeAdRewardsGranted": 5,
@@ -5331,6 +5421,101 @@
         "dailyLimit": 0,
         "createdAt": "2026-10-16T12:04:10.391Z",
         "updatedAt": "2026-10-16T12:04:10.391Z",
+        "metadata": {
+          "initialFreeLimit": 10
+        }
+      }
+    ],
+    [
+      "v19e_user_1797148400220",
+      {
+        "entitlementId": "ent_v19e_user_1797148400220_free",
+        "userId": "v19e_user_1797148400220",
+        "tier": "FREE",
+        "status": "ACTIVE",
+        "packageType": "NONE",
+        "source": "DEFAULT_FREE",
+        "startedAt": "2026-12-13T07:53:20.259Z",
+        "expiresAt": null,
+        "dailyLimit": 0,
+        "createdAt": "2026-12-13T07:53:20.259Z",
+        "updatedAt": "2026-12-13T07:53:20.259Z",
+        "metadata": {
+          "initialFreeLimit": 10
+        }
+      }
+    ],
+    [
+      "web_gam_user_1797148421950",
+      {
+        "entitlementId": "ent_web_gam_user_1797148421950_free",
+        "userId": "web_gam_user_1797148421950",
+        "tier": "FREE",
+        "status": "ACTIVE",
+        "packageType": "NONE",
+        "source": "DEFAULT_FREE",
+        "startedAt": "2026-12-13T07:53:42.035Z",
+        "expiresAt": null,
+        "dailyLimit": 0,
+        "createdAt": "2026-12-13T07:53:42.035Z",
+        "updatedAt": "2026-12-13T07:53:42.035Z",
+        "metadata": {
+          "initialFreeLimit": 10
+        }
+      }
+    ],
+    [
+      "web_gam_user_1797148478601",
+      {
+        "entitlementId": "ent_web_gam_user_1797148478601_free",
+        "userId": "web_gam_user_1797148478601",
+        "tier": "FREE",
+        "status": "ACTIVE",
+        "packageType": "NONE",
+        "source": "DEFAULT_FREE",
+        "startedAt": "2026-12-13T07:54:38.672Z",
+        "expiresAt": null,
+        "dailyLimit": 0,
+        "createdAt": "2026-12-13T07:54:38.672Z",
+        "updatedAt": "2026-12-13T07:54:38.672Z",
+        "metadata": {
+          "initialFreeLimit": 10
+        }
+      }
+    ],
+    [
+      "web_gam_user_1797152520648",
+      {
+        "entitlementId": "ent_web_gam_user_1797152520648_free",
+        "userId": "web_gam_user_1797152520648",
+        "tier": "FREE",
+        "status": "ACTIVE",
+        "packageType": "NONE",
+        "source": "DEFAULT_FREE",
+        "startedAt": "2026-12-13T09:02:00.722Z",
+        "expiresAt": null,
+        "dailyLimit": 0,
+        "createdAt": "2026-12-13T09:02:00.722Z",
+        "updatedAt": "2026-12-13T09:02:00.722Z",
+        "metadata": {
+          "initialFreeLimit": 10
+        }
+      }
+    ],
+    [
+      "web_gam_user_1797156919527",
+      {
+        "entitlementId": "ent_web_gam_user_1797156919527_free",
+        "userId": "web_gam_user_1797156919527",
+        "tier": "FREE",
+        "status": "ACTIVE",
+        "packageType": "NONE",
+        "source": "DEFAULT_FREE",
+        "startedAt": "2026-12-13T10:15:19.633Z",
+        "expiresAt": null,
+        "dailyLimit": 0,
+        "createdAt": "2026-12-13T10:15:19.633Z",
+        "updatedAt": "2026-12-13T10:15:19.633Z",
         "metadata": {
           "initialFreeLimit": 10
         }
@@ -8645,6 +8830,159 @@
           "req_rew_drain_12_1792152250384",
           "req_rew_drain_13_1792152250386",
           "req_rew_drain_14_1792152250389"
+        ]
+      }
+    ],
+    [
+      "v19e_user_1797148400220_2026-12-13",
+      {
+        "userId": "v19e_user_1797148400220",
+        "dateKey": "2026-12-13",
+        "totalQueriesCount": 15,
+        "textQueriesCount": 15,
+        "mediaQueriesCount": 0,
+        "freeAllowanceUsed": 10,
+        "adRewardsGranted": 5,
+        "adRewardsUsed": 0,
+        "premiumQueriesUsed": 0,
+        "cacheHitsCount": 0,
+        "lastUpdated": "2026-12-13T07:53:20.260Z",
+        "processedRequestIds": [
+          "req_rew_drain_0_1797148400220",
+          "req_rew_drain_1_1797148400222",
+          "req_rew_drain_2_1797148400225",
+          "req_rew_drain_3_1797148400227",
+          "req_rew_drain_4_1797148400230",
+          "req_rew_drain_5_1797148400233",
+          "req_rew_drain_6_1797148400236",
+          "req_rew_drain_7_1797148400240",
+          "req_rew_drain_8_1797148400242",
+          "req_rew_drain_9_1797148400245",
+          "req_rew_drain_10_1797148400247",
+          "req_rew_drain_11_1797148400250",
+          "req_rew_drain_12_1797148400252",
+          "req_rew_drain_13_1797148400254",
+          "req_rew_drain_14_1797148400257"
+        ]
+      }
+    ],
+    [
+      "web_gam_user_1797148421950_2026-12-13",
+      {
+        "userId": "web_gam_user_1797148421950",
+        "dateKey": "2026-12-13",
+        "totalQueriesCount": 12,
+        "textQueriesCount": 12,
+        "mediaQueriesCount": 0,
+        "freeAllowanceUsed": 10,
+        "adRewardsGranted": 5,
+        "adRewardsUsed": 0,
+        "premiumQueriesUsed": 0,
+        "cacheHitsCount": 0,
+        "lastUpdated": "2026-12-13T07:53:42.039Z",
+        "processedRequestIds": [
+          "drain_0_1797148421950",
+          "drain_1_1797148421986",
+          "drain_2_1797148421990",
+          "drain_3_1797148422003",
+          "drain_4_1797148422007",
+          "drain_5_1797148422012",
+          "drain_6_1797148422017",
+          "drain_7_1797148422021",
+          "drain_8_1797148422024",
+          "drain_9_1797148422027",
+          "drain_10_1797148422029",
+          "drain_11_1797148422032"
+        ]
+      }
+    ],
+    [
+      "web_gam_user_1797148478601_2026-12-13",
+      {
+        "userId": "web_gam_user_1797148478601",
+        "dateKey": "2026-12-13",
+        "totalQueriesCount": 12,
+        "textQueriesCount": 12,
+        "mediaQueriesCount": 0,
+        "freeAllowanceUsed": 10,
+        "adRewardsGranted": 5,
+        "adRewardsUsed": 0,
+        "premiumQueriesUsed": 0,
+        "cacheHitsCount": 0,
+        "lastUpdated": "2026-12-13T07:54:38.676Z",
+        "processedRequestIds": [
+          "drain_0_1797148478601",
+          "drain_1_1797148478631",
+          "drain_2_1797148478635",
+          "drain_3_1797148478639",
+          "drain_4_1797148478642",
+          "drain_5_1797148478644",
+          "drain_6_1797148478647",
+          "drain_7_1797148478654",
+          "drain_8_1797148478657",
+          "drain_9_1797148478660",
+          "drain_10_1797148478665",
+          "drain_11_1797148478668"
+        ]
+      }
+    ],
+    [
+      "web_gam_user_1797152520648_2026-12-13",
+      {
+        "userId": "web_gam_user_1797152520648",
+        "dateKey": "2026-12-13",
+        "totalQueriesCount": 12,
+        "textQueriesCount": 12,
+        "mediaQueriesCount": 0,
+        "freeAllowanceUsed": 10,
+        "adRewardsGranted": 5,
+        "adRewardsUsed": 0,
+        "premiumQueriesUsed": 0,
+        "cacheHitsCount": 0,
+        "lastUpdated": "2026-12-13T09:02:00.726Z",
+        "processedRequestIds": [
+          "drain_0_1797152520648",
+          "drain_1_1797152520672",
+          "drain_2_1797152520676",
+          "drain_3_1797152520678",
+          "drain_4_1797152520681",
+          "drain_5_1797152520701",
+          "drain_6_1797152520704",
+          "drain_7_1797152520707",
+          "drain_8_1797152520709",
+          "drain_9_1797152520713",
+          "drain_10_1797152520716",
+          "drain_11_1797152520719"
+        ]
+      }
+    ],
+    [
+      "web_gam_user_1797156919527_2026-12-13",
+      {
+        "userId": "web_gam_user_1797156919527",
+        "dateKey": "2026-12-13",
+        "totalQueriesCount": 12,
+        "textQueriesCount": 12,
+        "mediaQueriesCount": 0,
+        "freeAllowanceUsed": 10,
+        "adRewardsGranted": 5,
+        "adRewardsUsed": 0,
+        "premiumQueriesUsed": 0,
+        "cacheHitsCount": 0,
+        "lastUpdated": "2026-12-13T10:15:19.639Z",
+        "processedRequestIds": [
+          "drain_0_1797156919527",
+          "drain_1_1797156919554",
+          "drain_2_1797156919557",
+          "drain_3_1797156919560",
+          "drain_4_1797156919562",
+          "drain_5_1797156919601",
+          "drain_6_1797156919606",
+          "drain_7_1797156919610",
+          "drain_8_1797156919614",
+          "drain_9_1797156919618",
+          "drain_10_1797156919622",
+          "drain_11_1797156919627"
         ]
       }
     ]

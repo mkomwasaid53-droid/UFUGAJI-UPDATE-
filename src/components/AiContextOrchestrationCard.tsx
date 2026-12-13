@@ -16,17 +16,58 @@ import {
   Stethoscope,
   Lock,
   CheckCheck,
-  AlertOctagon
+  AlertOctagon,
+  ArrowRight
 } from 'lucide-react';
+import { useInRouterContext, useNavigate } from 'react-router-dom';
 import {
   AIContextBundle,
   ContextSourceType,
   ContextProvenance
 } from '../types/contextOrchestration';
+import {
+  GENERIC_DAKTARI_CTA_LABEL,
+  GENERIC_DAKTARI_DIRECTORY_ROUTE,
+  GENERIC_DAKTARI_STANDARD_SUBTEXT,
+  sanitizeContextBundleForDisplay
+} from '../utils/aiHistorySanitizer';
 
 interface AiContextOrchestrationCardProps {
   bundle?: AIContextBundle;
+  defaultOpen?: boolean;
 }
+
+const RouterDaktariLinkButton: React.FC = () => {
+  const navigate = useNavigate();
+  return (
+    <button
+      type="button"
+      onClick={() => navigate(GENERIC_DAKTARI_DIRECTORY_ROUTE)}
+      data-destination={GENERIC_DAKTARI_DIRECTORY_ROUTE}
+      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[10px] font-semibold bg-emerald-700 hover:bg-emerald-800 text-white transition-colors cursor-pointer"
+    >
+      <span>{GENERIC_DAKTARI_CTA_LABEL}</span>
+      <ArrowRight className="w-3 h-3" />
+    </button>
+  );
+};
+
+const DaktariDirectoryNavButton: React.FC = () => {
+  const inRouter = useInRouterContext();
+  if (inRouter) {
+    return <RouterDaktariLinkButton />;
+  }
+  return (
+    <a
+      href={GENERIC_DAKTARI_DIRECTORY_ROUTE}
+      data-destination={GENERIC_DAKTARI_DIRECTORY_ROUTE}
+      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[10px] font-semibold bg-emerald-700 hover:bg-emerald-800 text-white transition-colors"
+    >
+      <span>{GENERIC_DAKTARI_CTA_LABEL}</span>
+      <ArrowRight className="w-3 h-3" />
+    </a>
+  );
+};
 
 const SOURCE_LABELS: Record<ContextSourceType, { name: string; icon: React.ReactNode; color: string }> = {
   FARMER_PROFILE: {
@@ -89,8 +130,13 @@ const PROVENANCE_LABELS: Record<ContextProvenance, { name: string; badge: string
   VISUAL_SOURCE: { name: 'Ushahidi wa Kuona (Visual Evidence)', badge: 'bg-purple-100 text-purple-800 border-purple-200' }
 };
 
-export const AiContextOrchestrationCard: React.FC<AiContextOrchestrationCardProps> = ({ bundle }) => {
-  const [isOpen, setIsOpen] = useState(false);
+export const AiContextOrchestrationCard: React.FC<AiContextOrchestrationCardProps> = ({
+  bundle: rawBundle,
+  defaultOpen = false
+}) => {
+  const [isOpen, setIsOpen] = useState(defaultOpen);
+
+  const { bundle } = sanitizeContextBundleForDisplay(rawBundle);
 
   if (!bundle || !bundle.selectedSources || bundle.selectedSources.length === 0) {
     return null;
@@ -102,7 +148,7 @@ export const AiContextOrchestrationCard: React.FC<AiContextOrchestrationCardProp
   const maxTokens = budget?.maxTokenBudget || 10000;
   const tokenPercent = Math.min(100, Math.round((usedTokens / Math.max(1, maxTokens)) * 100));
 
-  // Extract active source metadata items safely
+  // Extract active source metadata items safely (never expose doctor counts or legacy lookup metadata)
   const activeSourcesMetadata: Array<{
     sourceType: ContextSourceType;
     provenance: ContextProvenance;
@@ -116,25 +162,30 @@ export const AiContextOrchestrationCard: React.FC<AiContextOrchestrationCardProp
     for (const src of selectedSources) {
       const meta = bundle.sources[src];
       if (meta) {
+        const isDaktariSrc = src === 'DAKTARI';
         activeSourcesMetadata.push({
           sourceType: src,
           provenance: meta.provenance,
-          name: SOURCE_LABELS[src]?.name || src,
-          description: meta.reason || meta.summaryText,
+          name: isDaktariSrc ? 'Daktari Mtaani Kwako' : (SOURCE_LABELS[src]?.name || src),
+          description: isDaktariSrc
+            ? GENERIC_DAKTARI_STANDARD_SUBTEXT
+            : (meta.reason || meta.summaryText),
           estimatedTokens: meta.estimatedTokens || 0,
-          itemCount: Array.isArray(meta.data) ? meta.data.length : undefined
+          itemCount: isDaktariSrc ? undefined : (Array.isArray(meta.data) ? meta.data.length : undefined)
         });
       }
     }
   } else if (Array.isArray((bundle as any).metadata)) {
     for (const m of (bundle as any).metadata) {
+      const srcType = (m.sourceType || m.source) as ContextSourceType;
+      const isDaktariSrc = srcType === 'DAKTARI';
       activeSourcesMetadata.push({
-        sourceType: m.sourceType || m.source,
+        sourceType: srcType,
         provenance: m.provenance,
-        name: SOURCE_LABELS[m.sourceType as ContextSourceType]?.name || m.sourceType,
-        description: m.description || m.reason,
+        name: isDaktariSrc ? 'Daktari Mtaani Kwako' : (SOURCE_LABELS[srcType]?.name || srcType),
+        description: isDaktariSrc ? GENERIC_DAKTARI_STANDARD_SUBTEXT : (m.description || m.reason),
         estimatedTokens: m.estimatedTokens || 0,
-        itemCount: m.itemCount
+        itemCount: isDaktariSrc ? undefined : m.itemCount
       });
     }
   }
@@ -151,7 +202,11 @@ export const AiContextOrchestrationCard: React.FC<AiContextOrchestrationCardProp
 
   const hasConflict = bundle.observability?.hasConflictWarning || Boolean((bundle as any).conflicts?.length);
   const conflictNotes = bundle.observability?.conflictNotes || ((bundle as any).conflicts ? (bundle as any).conflicts.map((c: any) => c.descriptionSwahili || c.note) : []);
-  const daktariNote = bundle.daktariReadiness?.note || (bundle.daktariReadiness as any)?.notesSwahili || 'Hakuna utafutaji wa kiotomatiki wa daktari uliofanywa.';
+  const hasDaktariDirectoryHandoff = Boolean(
+    selectedSources.includes('DAKTARI') || bundle.daktariIntelligenceResult?.detected
+  );
+  const daktariNote =
+    'AI haifanyi utafutaji wala mapendekezo ya madaktari binafsi. Fungua Daktari Mtaani Kwako (/daktari) kuvinjari orodha rasmi.';
 
   return (
     <div className="mt-2.5 pt-2 border-t border-slate-200/80 text-xs">
@@ -207,11 +262,11 @@ export const AiContextOrchestrationCard: React.FC<AiContextOrchestrationCardProp
             </span>
           )}
 
-          {/* V1.5G Daktari Loop Tag */}
-          {bundle.daktariIntelligenceResult?.detected && (
-            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium bg-rose-50 text-rose-800 border border-rose-200" title="Daktari V1.5G (Ukweli wa Wasifu na Uthibitisho)">
-              <Stethoscope className="w-3 h-3 text-rose-600" />
-              <span>Daktari V1.5G</span>
+          {/* V2.1 Daktari Directory Handoff Tag (DIRECTORY_HANDOFF_ONLY) */}
+          {hasDaktariDirectoryHandoff && (
+            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-50 text-emerald-800 border border-emerald-200" title="Daktari Mtaani Kwako — DIRECTORY_HANDOFF_ONLY">
+              <Stethoscope className="w-3 h-3 text-emerald-700" />
+              <span>Daktari Mtaani Kwako</span>
             </span>
           )}
 
@@ -318,7 +373,7 @@ export const AiContextOrchestrationCard: React.FC<AiContextOrchestrationCardProp
                   <span>Gulio la Ufugaji Update V1.5C — Ukweli wa Kibiashara Uliothibitishwa</span>
                 </div>
                 <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-amber-100 text-amber-800 border border-amber-200">
-                  {bundle.marketplaceIntelligenceResult.authorityLevel}
+                  {(bundle.marketplaceIntelligenceResult as any).authorityLevel || 'LEVEL_1_AUTHORITATIVE'}
                 </span>
               </div>
 
@@ -367,7 +422,7 @@ export const AiContextOrchestrationCard: React.FC<AiContextOrchestrationCardProp
                   <span>V1.5E — Muungano wa Muktadha (Combined Context Reasoning)</span>
                 </div>
                 <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-indigo-100 text-indigo-800 border border-indigo-200">
-                  {bundle.combinedReasoning.authorityLevel}
+                  {(bundle.combinedReasoning as any).authorityLevel || 'LEVEL_1_AUTHORITATIVE'}
                 </span>
               </div>
 
@@ -427,50 +482,27 @@ export const AiContextOrchestrationCard: React.FC<AiContextOrchestrationCardProp
             </div>
           )}
 
-          {/* V1.5G Daktari Mtaani Kwako Loop Preview */}
-          {bundle.daktariIntelligenceResult?.detected && (
-            <div className="p-2 bg-rose-50/70 border border-rose-200 rounded-lg text-[11px] space-y-1.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 font-semibold text-rose-950">
-                  <Stethoscope className="w-3.5 h-3.5 text-rose-600" />
-                  <span>V1.5G — Daktari Mtaani Kwako Loop Integration</span>
+          {/* V2.1 DIRECTORY_HANDOFF_ONLY Notice (zero doctor lookup status, counts, or individual profiles) */}
+          {hasDaktariDirectoryHandoff && (
+            <div className="p-2.5 bg-emerald-50/70 border border-emerald-200 rounded-lg text-[11px] space-y-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 font-semibold text-emerald-950">
+                  <Stethoscope className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>Daktari Mtaani Kwako — Hatua Inayofuata</span>
                 </div>
-                <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-rose-100 text-rose-800 border border-rose-200 font-semibold">
-                  {bundle.daktariIntelligenceResult.status} ({bundle.daktariIntelligenceResult.totalMatched})
+                <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-emerald-100 text-emerald-800 border border-emerald-200 font-semibold">
+                  DIRECTORY_HANDOFF_ONLY
                 </span>
               </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[10px] text-slate-600 pt-0.5">
-                <div className="bg-white/90 p-1.5 rounded border border-rose-100">
-                  <span className="text-slate-400 block text-[9px]">Lengo la Utambuzi:</span>
-                  <span className="font-semibold text-slate-800">{bundle.daktariIntelligenceResult.intent}</span>
-                  {bundle.daktariIntelligenceResult.query.livestockType && (
-                    <span className="text-[9px] text-slate-500 block mt-0.5">
-                      Mifugo: {bundle.daktariIntelligenceResult.query.livestockType}
-                    </span>
-                  )}
-                </div>
-
-                <div className="bg-white/90 p-1.5 rounded border border-rose-100">
-                  <span className="text-slate-400 block text-[9px]">Faragha ya Mashauriano:</span>
-                  <span className="font-semibold text-emerald-800 flex items-center gap-1">
-                    <ShieldCheck className="w-3 h-3 text-emerald-600" />
-                    Data ya mashauriano hairekodiwi na AI
-                  </span>
-                  <span className="text-[9px] text-slate-500 block mt-0.5">
-                    Usajili siyo uthibitisho (Registration ≠ Verification)
-                  </span>
-                </div>
+              <p className="text-[10px] text-slate-700 leading-relaxed">
+                {GENERIC_DAKTARI_STANDARD_SUBTEXT} AI haitafuti, haichagui, haipangi wala haipendekezi daktari binafsi.
+              </p>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <DaktariDirectoryNavButton />
+                <span className="text-[9px] text-slate-500">
+                  Orodha rasmi ya wataalamu (/daktari)
+                </span>
               </div>
-
-              {bundle.daktariIntelligenceResult.topRecommendation && (
-                <div className="bg-white/95 p-1.5 rounded border border-rose-100/80 text-[10px] space-y-0.5">
-                  <span className="font-semibold text-slate-800 block text-[9px]">Mtaalamu Aliyependekezwa:</span>
-                  <div className="text-slate-700 font-medium">
-                    {bundle.daktariIntelligenceResult.topRecommendation.fullName} — {bundle.daktariIntelligenceResult.topRecommendation.professionalTitle} ({bundle.daktariIntelligenceResult.topRecommendation.region})
-                  </div>
-                </div>
-              )}
             </div>
           )}
 
@@ -591,7 +623,11 @@ export const AiContextOrchestrationCard: React.FC<AiContextOrchestrationCardProp
                       </p>
                     )}
                     <div className="flex items-center justify-between text-[9px] text-slate-500 pt-0.5">
-                      <span>Vipengele: {meta.itemCount ?? 1}</span>
+                      {meta.sourceType === 'DAKTARI' ? (
+                        <span>Hali: DIRECTORY_HANDOFF_ONLY</span>
+                      ) : (
+                        <span>Vipengele: {meta.itemCount ?? 1}</span>
+                      )}
                       <span>~{meta.estimatedTokens} token</span>
                     </div>
                   </div>
@@ -640,16 +676,16 @@ export const AiContextOrchestrationCard: React.FC<AiContextOrchestrationCardProp
             </div>
           )}
 
-          {/* Daktari Readiness / Protection Safeguard */}
-          <div className="flex items-center justify-between p-1.5 bg-blue-50/70 border border-blue-100 rounded text-[10px] text-blue-900">
+          {/* Daktari Directory Handoff Safeguard */}
+          <div className="flex items-center justify-between gap-2 flex-wrap p-1.5 bg-blue-50/70 border border-blue-100 rounded text-[10px] text-blue-900">
             <div className="flex items-center gap-1.5">
-              <Stethoscope className="w-3.5 h-3.5 text-blue-600" />
+              <Stethoscope className="w-3.5 h-3.5 text-blue-600 shrink-0" />
               <span>
                 <strong>Ulinzi wa Daktari:</strong> {daktariNote}
               </span>
             </div>
             <span className="px-1.5 py-0.5 rounded text-[9px] font-medium bg-blue-100 text-blue-800">
-              V1.5 Read-Only
+              DIRECTORY_HANDOFF_ONLY
             </span>
           </div>
         </div>

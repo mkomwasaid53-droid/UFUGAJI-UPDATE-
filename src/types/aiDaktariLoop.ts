@@ -1,15 +1,15 @@
 /**
- * UFUGAJI UPDATE — V1.5G Daktari Mtaani Kwako Loop Integration Types
- * 
- * Central types for the professional assistance module integration into:
- * AI ↔ My Assistant ↔ Marketplace ecosystem.
- * 
- * CORE PRINCIPLE:
- * "AI/My Assistant can identify a signal and guide the farmer toward professional help.
- * AI/My Assistant is NOT the professional assessor."
- * "Daktari Mtaani Kwako provides professional discovery and verified professional information."
- * "Consultation/private medical interaction data MUST NOT automatically flow back into AI context."
+ * UFUGAJI UPDATE V2.1 — AI–DAKTARI INTEGRATION POLICY TYPES
+ *
+ * CORE POLICY (V2.1 — DIRECTORY_HANDOFF_ONLY):
+ * - AI Assistant MUST NOT search for, select, rank, name, or recommend individual veterinary professionals.
+ * - AI provides general livestock guidance, explains when professional help may be needed,
+ *   and directs the user to the Daktari Mtaani Kwako module (/daktari).
+ * - Daktari Mtaani Kwako is the sole source of professional discovery.
+ * - Consultation/private medical interaction data MUST NOT flow into AI context.
  */
+
+export type DaktariAIPolicyMode = 'DIRECTORY_HANDOFF_ONLY';
 
 export type DaktariSearchIntent =
   | 'DAKTARI_SEARCH'
@@ -26,8 +26,7 @@ export type DaktariSearchIntent =
 
 /**
  * STRICT RULE: Registration ≠ Verification
- * A professional who has registered or paid registration fee must NOT automatically
- * receive "Verified" status unless actual verification status confirms it.
+ * @deprecated Retained for backward compatibility only; AI must not inspect or claim individual verification status.
  */
 export type AuthoritativeDoctorVerificationStatus =
   | 'REGISTERED'
@@ -38,9 +37,8 @@ export type AuthoritativeDoctorVerificationStatus =
   | 'UNAVAILABLE';
 
 /**
- * Structured Daktari Query (Section 5)
- * Only populate fields supported by the farmer's request or trusted context.
- * Never invent location, specialty, livestock type, urgency, emergency requirement.
+ * Structured Daktari Intent & Handoff Context (non-identifying metadata only).
+ * Used exclusively for intent detection and generic Daktari Mtaani Kwako handoff guidance.
  */
 export interface DaktariQuery {
   intent: DaktariSearchIntent;
@@ -54,13 +52,13 @@ export interface DaktariQuery {
   emergency?: boolean;
   verificationPreference?: boolean;
   availabilityPreference?: string;
+  /** @deprecated V2.1 AI–Daktari Policy: AI must never search or resolve specific named doctors. */
   specificDoctorName?: string;
 }
 
 /**
- * Safe Structured Daktari Profile Data for AI Context (Section 20)
- * Only public profile fields are included.
- * Private consultation content (messages, notes, diagnosis, history) MUST NOT BE INCLUDED.
+ * @deprecated V2.1 AI–Daktari Policy: Individual professional profile data MUST NOT be returned to or used by AI.
+ * Retained temporarily for type compatibility with legacy modules until later cleanup steps.
  */
 export interface DaktariContextProfile {
   profileId: string;
@@ -84,8 +82,8 @@ export interface DaktariContextProfile {
 }
 
 /**
- * Daktari Handoff Model (Section 39)
- * Used when AI or My Assistant detects a signal recommending professional care.
+ * Daktari Handoff Model (DIRECTORY_HANDOFF_ONLY)
+ * Used when AI detects a signal recommending professional veterinary care.
  * SIGNAL ≠ DIAGNOSIS
  */
 export interface DaktariHandoff {
@@ -106,19 +104,29 @@ export interface DaktariHandoff {
   urgency: 'ROUTINE' | 'ADVISORY' | 'URGENT' | 'EMERGENCY';
   suggestedAction: 'PROFESSIONAL_ASSESSMENT' | 'CONSULTATION_SEARCH' | 'EMERGENCY_CARE';
   explanatoryNoteSwahili: string;
+  directoryRoute?: '/daktari';
 }
 
 /**
- * Daktari AI Intelligence Result (Section 4, 9, 20)
- * Authoritative outcome of Daktari discovery passed into the context bundle.
+ * Daktari AI Directory Handoff Result (V2.1 DIRECTORY_HANDOFF_ONLY).
+ *
+ * Policy guarantees:
+ * - `results` is ALWAYS empty (`[]`) — AI never returns individual professionals.
+ * - `topRecommendation` is ALWAYS `undefined` — AI never selects or recommends a professional.
+ * - `totalMatched` is ALWAYS `0` — AI never queries or counts registry records.
  */
 export interface DaktariAIIntelligenceResult {
   detected: boolean;
   intent: DaktariSearchIntent;
   query: DaktariQuery;
-  status: 'FOUND' | 'NO_RESULT' | 'RETRIEVAL_ERROR';
-  totalMatched: number;
+  status: 'DIRECTORY_HANDOFF_ONLY' | 'NO_RESULT' | 'RETRIEVAL_ERROR' | 'FOUND';
+  policyMode?: DaktariAIPolicyMode;
+  directoryRoute?: '/daktari';
+  /** @deprecated V2.1 AI–Daktari Policy: Always 0. AI never queries or counts registry professionals. */
+  totalMatched: 0;
+  /** @deprecated V2.1 AI–Daktari Policy: Always empty []. AI never returns individual professional profiles. */
   results: DaktariContextProfile[];
+  /** @deprecated V2.1 AI–Daktari Policy: Always undefined. AI never recommends an individual professional. */
   topRecommendation?: DaktariContextProfile;
   handoff?: DaktariHandoff;
   deterministicExplanationSwahili: string;
@@ -128,9 +136,15 @@ export interface DaktariAIIntelligenceResult {
   consultationPrivacyConfirmed: true;
 }
 
+/**
+ * @deprecated V2.1 AI–Daktari Policy: AI no longer searches the professional registry.
+ * Always returns `results: []` and `totalMatched: 0`.
+ */
 export interface DaktariSearchResult {
-  status: 'FOUND' | 'NO_RESULT' | 'RETRIEVAL_ERROR';
+  status: 'DIRECTORY_HANDOFF_ONLY' | 'NO_RESULT' | 'RETRIEVAL_ERROR' | 'FOUND';
+  /** @deprecated Always empty [] under V2.1 AI–Daktari Policy. */
   results: DaktariContextProfile[];
-  totalMatched: number;
+  /** @deprecated Always 0 under V2.1 AI–Daktari Policy. */
+  totalMatched: 0;
   query: DaktariQuery;
 }

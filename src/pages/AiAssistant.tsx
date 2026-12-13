@@ -80,12 +80,20 @@ import {
   StructuredVisualMarketplaceQuery
 } from '../types/visualMarketplace';
 import { validateAndSanitizeVisualIntentResult } from '../utils/visualMarketplaceNormalizer';
-import { classifyDoctorIntent, validateAndSanitizeDoctorAction } from '../utils/doctorHandoffClassifier';
+import { classifyDoctorIntent } from '../utils/doctorHandoffClassifier';
+import {
+  sanitizeDoctorActionForFrontend,
+  sanitizeMessageActions,
+  sanitizeContextBundleForDisplay,
+  sanitizeChatMessageForPolicy,
+  sanitizeChatMessagesList,
+  sanitizeConversationMetadataList,
+  readAndSanitizeLocalStorageMessages,
+  sanitizeFirestoreMessagesUserScoped
+} from '../utils/aiHistorySanitizer';
 import { validateImageFile } from '../utils/imageValidation';
 import { IMAGE_PIPELINE_STAGES, IMAGE_ERROR_CATEGORIES } from '../types/imagePipeline';
 import { validateVideoFile } from '../utils/videoValidation';
-import { daktariService } from '../services/daktariService';
-import { ProfessionalProfile } from '../types/daktari';
 import {
   VideoInputState,
   VIDEO_PIPELINE_STAGES,
@@ -228,14 +236,21 @@ export const AiAssistant: React.FC = () => {
     return null;
   });
 
-  // Conversations list loaded initially from local cache
+  // Conversations list loaded initially from local cache (sanitized for V2.1 policy)
   const [conversations, setConversations] = useState<AiConversation[]>(() => {
     if (!authUid) return [];
     try {
-      const cached = localStorage.getItem(`ai_conversations_${authUid}`);
+      const storageKey = `ai_conversations_${authUid}`;
+      const cached = localStorage.getItem(storageKey);
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        const { conversations: cleanConvs, changed } = sanitizeConversationMetadataList(parsed);
+        if (changed) {
+          try {
+            localStorage.setItem(storageKey, JSON.stringify(cleanConvs));
+          } catch {}
+        }
+        if (cleanConvs.length > 0) return cleanConvs;
       }
     } catch {}
     return [];
@@ -244,13 +259,11 @@ export const AiAssistant: React.FC = () => {
   // Messages initial state — Defaults to fresh welcome state ("Mazungumzo Mapya"), unless explicitly requested via URL
   const [messages, setMessages] = useState<AiChatMessage[]>(() => {
     if (initialConvParam && authUid) {
-      try {
-        const cached = localStorage.getItem(`ai_conv_messages_${authUid}_${initialConvParam}`);
-        if (cached) {
-          const parsed = JSON.parse(cached);
-          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-        }
-      } catch {}
+      const { found, messages: cleanMessages } = readAndSanitizeLocalStorageMessages(
+        localStorage,
+        `ai_conv_messages_${authUid}_${initialConvParam}`
+      );
+      if (found && cleanMessages.length > 0) return cleanMessages;
     }
     return [DEFAULT_WELCOME_MESSAGE];
   });
@@ -1277,10 +1290,9 @@ export const AiAssistant: React.FC = () => {
   // Marketplace integration state
   const [marketplaceProducts, setMarketplaceProducts] = useState<MarketplaceProduct[]>([]);
   const [publishedShops, setPublishedShops] = useState<DigitalShop[]>([]);
-  const [daktariProfiles, setDaktariProfiles] = useState<ProfessionalProfile[]>([]);
   const [selectedModalProduct, setSelectedModalProduct] = useState<MarketplaceProduct | null>(null);
 
-  // Preload marketplace products & published shops & daktari profiles for instant retrieval
+  // Preload marketplace products & published shops for instant retrieval
   useEffect(() => {
     let isMounted = true;
     const loadMarketData = async () => {
@@ -1295,15 +1307,6 @@ export const AiAssistant: React.FC = () => {
         }
       } catch (err) {
         console.warn('Could not preload marketplace products for AI assistant:', err);
-      }
-
-      try {
-        const docs = await daktariService.getDoctors();
-        if (isMounted && docs) {
-          setDaktariProfiles(docs);
-        }
-      } catch (docErr) {
-        console.warn('Could not preload daktari profiles for AI assistant:', docErr);
       }
     };
     loadMarketData();
@@ -1541,47 +1544,45 @@ export const AiAssistant: React.FC = () => {
       const storageUid = targetUid || currentAuthUid || activeUid;
       if (!storageUid || !convId) return;
 
-      // 1. Immediate local cache check for instant rendering
+      // 1. Immediate local cache check for instant rendering (V2.1 sanitized & persisted back if legacy fields existed)
       let hadCachedMessages = false;
+      const localMessagesKey = `ai_conv_messages_${storageUid}_${convId}`;
       try {
-        const cached = localStorage.getItem(`ai_conv_messages_${storageUid}_${convId}`);
-        if (cached) {
-          const parsed = JSON.parse(cached);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            hadCachedMessages = true;
-            const sanitized = parsed.map((m: AiChatMessage) => {
-              let nextMsg = { ...m };
-              const sessionMedia = sessionMediaBlobsRef.current.get(m.id);
-              const validSession = Boolean(sessionMedia && sessionMedia.conversationId === convId);
+        const localClean = readAndSanitizeLocalStorageMessages(localStorage, localMessagesKey);
+        if (localClean.found && localClean.messages.length > 0) {
+          hadCachedMessages = true;
+          const hydrated = localClean.messages.map((m: AiChatMessage) => {
+            let nextMsg = { ...m };
+            const sessionMedia = sessionMediaBlobsRef.current.get(m.id);
+            const validSession = Boolean(sessionMedia && sessionMedia.conversationId === convId);
 
-              if (nextMsg.imageAttachment) {
-                const candidateBlob = (validSession ? sessionMedia?.imagePreviewUrl : undefined) || nextMsg.imageAttachment.localPreviewUrl;
-                const isBlobActive = Boolean(candidateBlob && activeBlobUrlsRef.current.has(candidateBlob));
-                nextMsg = {
-                  ...nextMsg,
-                  imageAttachment: {
-                    ...nextMsg.imageAttachment,
-                    localPreviewUrl: isBlobActive ? candidateBlob : undefined,
-                    imageAvailableForModel: isBlobActive,
-                  },
-                };
-              }
-              if (nextMsg.videoAttachment) {
-                const candidateBlob = (validSession ? sessionMedia?.videoPreviewUrl : undefined) || nextMsg.videoAttachment.localPreviewUrl;
-                const isBlobActive = Boolean(candidateBlob && activeBlobUrlsRef.current.has(candidateBlob));
-                nextMsg = {
-                  ...nextMsg,
-                  videoAttachment: {
-                    ...nextMsg.videoAttachment,
-                    localPreviewUrl: isBlobActive ? candidateBlob : undefined,
-                    videoAvailableForModel: isBlobActive,
-                  },
-                };
-              }
-              return nextMsg;
-            });
-            setMessages(sanitized);
-          }
+            if (nextMsg.imageAttachment) {
+              const candidateBlob = (validSession ? sessionMedia?.imagePreviewUrl : undefined) || nextMsg.imageAttachment.localPreviewUrl;
+              const isBlobActive = Boolean(candidateBlob && activeBlobUrlsRef.current.has(candidateBlob));
+              nextMsg = {
+                ...nextMsg,
+                imageAttachment: {
+                  ...nextMsg.imageAttachment,
+                  localPreviewUrl: isBlobActive ? candidateBlob : undefined,
+                  imageAvailableForModel: isBlobActive,
+                },
+              };
+            }
+            if (nextMsg.videoAttachment) {
+              const candidateBlob = (validSession ? sessionMedia?.videoPreviewUrl : undefined) || nextMsg.videoAttachment.localPreviewUrl;
+              const isBlobActive = Boolean(candidateBlob && activeBlobUrlsRef.current.has(candidateBlob));
+              nextMsg = {
+                ...nextMsg,
+                videoAttachment: {
+                  ...nextMsg.videoAttachment,
+                  localPreviewUrl: isBlobActive ? candidateBlob : undefined,
+                  videoAvailableForModel: isBlobActive,
+                },
+              };
+            }
+            return nextMsg;
+          });
+          setMessages(hydrated);
         }
       } catch {}
 
@@ -1601,14 +1602,16 @@ export const AiAssistant: React.FC = () => {
 
         let loadedSubDocs: any[] = [];
         let loadedDocArray: any[] = [];
+        let resolvedFirestoreOwnerUid = currentAuthUid;
 
         for (const uid of candidateUids) {
           // Attempt 1: Read from subcollection 'messages' (without restrictive orderBy so no docs are dropped)
           try {
             const msgsRef = collection(db, 'users', uid, 'aiConversations', convId, 'messages');
-            let snap = await getDocs(msgsRef);
+            const snap = await getDocs(msgsRef);
             if (!snap.empty) {
               loadedSubDocs = snap.docs;
+              resolvedFirestoreOwnerUid = uid;
               break;
             }
           } catch (subErr) {
@@ -1624,6 +1627,7 @@ export const AiAssistant: React.FC = () => {
               const docArr = cData?.messages || cData?.chatHistory || cData?.history;
               if (Array.isArray(docArr) && docArr.length > 0) {
                 loadedDocArray = docArr;
+                resolvedFirestoreOwnerUid = uid;
                 break;
               }
             }
@@ -1633,16 +1637,8 @@ export const AiAssistant: React.FC = () => {
         }
 
         if (loadedSubDocs.length > 0) {
-          const loaded: AiChatMessage[] = loadedSubDocs.map((d) => {
+          const normalizedRecords = loadedSubDocs.map((d) => {
             const data = d.data();
-            const role = data.role === 'assistant' || data.role === 'model' ? 'model' : 'user';
-            const rawDate = data.createdAt || '';
-            let timeStr = new Date().toLocaleTimeString('sw-TZ', { hour: '2-digit', minute: '2-digit' });
-            if (rawDate) {
-              try {
-                timeStr = new Date(rawDate).toLocaleTimeString('sw-TZ', { hour: '2-digit', minute: '2-digit' });
-              } catch {}
-            }
             let rawContent = data.content || data.text || '';
             if (data.imageAttachment && typeof rawContent === 'string' && rawContent.startsWith('[Picha:') && rawContent.endsWith(']')) {
               rawContent = '';
@@ -1650,51 +1646,63 @@ export const AiAssistant: React.FC = () => {
             if (data.videoAttachment && typeof rawContent === 'string' && rawContent.startsWith('[Video:') && rawContent.endsWith(']')) {
               rawContent = '';
             }
-            const sessionMedia = sessionMediaBlobsRef.current.get(d.id);
-            const isSessionValid = Boolean(sessionMedia && sessionMedia.conversationId === convId);
+            return {
+              messageId: d.id,
+              rawData: {
+                ...data,
+                content: rawContent,
+                text: rawContent
+              }
+            };
+          });
 
+          // V2.1 Step 3: Strict authenticated user-scoped sanitization on Firestore messages.
+          // Never writes across user boundaries; if write-back is blocked by rules, hides legacy fields on read.
+          const { messages: sanitizedFirestoreMsgs, audit: fsAudit } = await sanitizeFirestoreMessagesUserScoped({
+            authenticatedUid: currentAuthUid,
+            targetOwnerUid: resolvedFirestoreOwnerUid,
+            conversationId: convId,
+            records: normalizedRecords,
+            persistCleanMessage: async (messageId, cleanPayload) => {
+              await setDoc(
+                doc(db, 'users', currentAuthUid, 'aiConversations', convId, 'messages', messageId),
+                sanitizeFirestoreData(cleanPayload)
+              );
+            }
+          });
+
+          if (fsAudit.sanitizedInMemoryCount > 0 && !fsAudit.persistedCleanly) {
+            console.debug('[V2.1 AI History Sanitization Audit]', fsAudit);
+          }
+
+          const loaded: AiChatMessage[] = sanitizedFirestoreMsgs.map((msg) => {
+            const sessionMedia = sessionMediaBlobsRef.current.get(msg.id);
+            const isSessionValid = Boolean(sessionMedia && sessionMedia.conversationId === convId);
             const activeVideoBlob = isSessionValid ? sessionMedia?.videoPreviewUrl : undefined;
             const isVideoActive = Boolean(activeVideoBlob && activeBlobUrlsRef.current.has(activeVideoBlob));
-
             const activeImageBlob = isSessionValid ? sessionMedia?.imagePreviewUrl : undefined;
             const isImageActive = Boolean(activeImageBlob && activeBlobUrlsRef.current.has(activeImageBlob));
 
             return {
-              id: d.id,
-              role,
-              text: rawContent,
-              timestamp: timeStr,
-              createdAt: rawDate || new Date().toISOString(),
-              personalized: Boolean(data.personalized),
-              marketplaceRecommendations: data.marketplaceRecommendations || undefined,
-              doctorAction: data.doctorAction || undefined,
-              historyQuestionResult: data.historyQuestionResult || undefined,
-              contextBundle: data.contextBundle || undefined,
-              visualMarketplaceIntent: data.visualMarketplaceIntent || undefined,
-              visualMarketplaceQuery: data.visualMarketplaceQuery || undefined,
-              actions: data.actions || undefined,
-              imageAttachment: data.imageAttachment ? {
-                fileName: data.imageAttachment.fileName,
-                mimeType: data.imageAttachment.mimeType,
-                sizeBytes: data.imageAttachment.sizeBytes,
-                width: data.imageAttachment.width,
-                height: data.imageAttachment.height,
-                localPreviewUrl: isImageActive ? activeImageBlob : undefined,
-                imageAvailableForModel: isImageActive,
-              } : undefined,
-              videoAttachment: data.videoAttachment ? {
-                id: data.videoAttachment.id || d.id,
-                fileName: data.videoAttachment.fileName,
-                mimeType: data.videoAttachment.mimeType,
-                fileSize: data.videoAttachment.fileSize,
-                sizeBytes: data.videoAttachment.sizeBytes || data.videoAttachment.fileSize,
-                duration: data.videoAttachment.duration,
-                durationSeconds: data.videoAttachment.durationSeconds || data.videoAttachment.duration,
-                width: data.videoAttachment.width,
-                height: data.videoAttachment.height,
-                localPreviewUrl: isVideoActive ? activeVideoBlob : undefined,
-                videoAvailableForModel: isVideoActive,
-              } : undefined,
+              ...msg,
+              timestamp:
+                msg.timestamp ||
+                new Date(msg.createdAt || Date.now()).toLocaleTimeString('sw-TZ', { hour: '2-digit', minute: '2-digit' }),
+              createdAt: msg.createdAt || new Date().toISOString(),
+              imageAttachment: msg.imageAttachment
+                ? {
+                    ...msg.imageAttachment,
+                    localPreviewUrl: isImageActive ? activeImageBlob : undefined,
+                    imageAvailableForModel: isImageActive
+                  }
+                : undefined,
+              videoAttachment: msg.videoAttachment
+                ? {
+                    ...msg.videoAttachment,
+                    localPreviewUrl: isVideoActive ? activeVideoBlob : undefined,
+                    videoAvailableForModel: isVideoActive
+                  }
+                : undefined
             };
           });
 
@@ -1705,22 +1713,19 @@ export const AiAssistant: React.FC = () => {
             return tA - tB;
           });
 
-          // Merge with any cached messages that might exist locally to never lose turns
+          // Merge with any sanitized cached messages that might exist locally to never lose turns
           let mergedMessages = [...loaded];
           try {
-            const localCached = localStorage.getItem(`ai_conv_messages_${storageUid}_${convId}`);
-            if (localCached) {
-              const localParsed = JSON.parse(localCached);
-              if (Array.isArray(localParsed) && localParsed.length > loaded.length) {
-                const map = new Map<string, AiChatMessage>();
-                for (const m of localParsed) {
-                  if (m?.id) map.set(m.id, m);
-                }
-                for (const m of loaded) {
-                  if (m?.id) map.set(m.id, m);
-                }
-                mergedMessages = Array.from(map.values());
+            const localSanitized = readAndSanitizeLocalStorageMessages(localStorage, localMessagesKey);
+            if (localSanitized.found && localSanitized.messages.length > loaded.length) {
+              const map = new Map<string, AiChatMessage>();
+              for (const m of localSanitized.messages) {
+                if (m?.id) map.set(m.id, m);
               }
+              for (const m of loaded) {
+                if (m?.id) map.set(m.id, m);
+              }
+              mergedMessages = Array.from(map.values());
             }
           } catch {}
 
@@ -1732,34 +1737,18 @@ export const AiAssistant: React.FC = () => {
 
           setMessages(mergedMessages);
           try {
-            localStorage.setItem(`ai_conv_messages_${storageUid}_${convId}`, JSON.stringify(mergedMessages));
+            localStorage.setItem(localMessagesKey, JSON.stringify(mergedMessages));
           } catch {}
         } else if (loadedDocArray.length > 0) {
-          // Parse messages from the conversation document's internal array
-          const loadedFromDoc: AiChatMessage[] = loadedDocArray.map((m: any, idx: number) => {
-            const role = m.role === 'assistant' || m.role === 'model' ? 'model' : 'user';
-            const rawDate = m.createdAt || '';
-            let timeStr = m.timestamp || new Date().toLocaleTimeString('sw-TZ', { hour: '2-digit', minute: '2-digit' });
-            if (rawDate && !m.timestamp) {
-              try {
-                timeStr = new Date(rawDate).toLocaleTimeString('sw-TZ', { hour: '2-digit', minute: '2-digit' });
-              } catch {}
-            }
-            return {
-              id: m.id || m.messageId || `doc-msg-${idx}-${Date.now()}`,
-              role,
-              text: m.text || m.content || '',
-              timestamp: timeStr,
-              createdAt: rawDate || new Date().toISOString(),
-              personalized: Boolean(m.personalized),
-              doctorAction: m.doctorAction || undefined,
-              marketplaceRecommendations: m.marketplaceRecommendations || undefined,
-              visualMarketplaceIntent: m.visualMarketplaceIntent || undefined,
-              actions: m.actions || undefined,
-              imageAttachment: m.imageAttachment || undefined,
-              videoAttachment: m.videoAttachment || undefined,
-            };
-          });
+          // Parse and sanitize messages from the conversation document's internal array
+          const docSanitized = sanitizeChatMessagesList(loadedDocArray);
+          const loadedFromDoc: AiChatMessage[] = docSanitized.messages.map((m) => ({
+            ...m,
+            timestamp:
+              m.timestamp ||
+              new Date(m.createdAt || Date.now()).toLocaleTimeString('sw-TZ', { hour: '2-digit', minute: '2-digit' }),
+            createdAt: m.createdAt || new Date().toISOString()
+          }));
 
           loadedFromDoc.sort((a, b) => {
             const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
@@ -1767,21 +1756,29 @@ export const AiAssistant: React.FC = () => {
             return tA - tB;
           });
 
+          // Attempt authenticated user-scoped write-back ONLY for own user's conversation document
+          if (docSanitized.changed && resolvedFirestoreOwnerUid === currentAuthUid) {
+            try {
+              await setDoc(
+                doc(db, 'users', currentAuthUid, 'aiConversations', convId),
+                sanitizeFirestoreData({ messages: loadedFromDoc }),
+                { merge: true }
+              );
+            } catch (docCleanErr) {
+              console.debug('[V2.1 AI History Sanitization Audit] Embedded doc write-back skipped/blocked; hidden in memory:', docCleanErr);
+            }
+          }
+
           setMessages(loadedFromDoc);
           try {
-            localStorage.setItem(`ai_conv_messages_${storageUid}_${convId}`, JSON.stringify(loadedFromDoc));
+            localStorage.setItem(localMessagesKey, JSON.stringify(loadedFromDoc));
           } catch {}
         } else {
-          // If no messages found in Firestore, fallback to cached or welcome
-          const cached = localStorage.getItem(`ai_conv_messages_${storageUid}_${convId}`);
-          if (cached) {
-            try {
-              const parsed = JSON.parse(cached);
-              if (Array.isArray(parsed) && parsed.length > 0) {
-                setMessages(parsed);
-                return;
-              }
-            } catch {}
+          // If no messages found in Firestore, fallback to sanitized cached or welcome
+          const fallbackLocal = readAndSanitizeLocalStorageMessages(localStorage, localMessagesKey);
+          if (fallbackLocal.found && fallbackLocal.messages.length > 0) {
+            setMessages(fallbackLocal.messages);
+            return;
           }
           setMessages([DEFAULT_WELCOME_MESSAGE]);
         }
@@ -1818,13 +1815,20 @@ export const AiAssistant: React.FC = () => {
     const storageUid = currentAuthUid || activeUid;
     if (!storageUid) return;
 
-    // Load initial list from local cache
+    // Load initial list from local cache (sanitized for V2.1 policy)
     try {
-      const cached = localStorage.getItem(`ai_conversations_${storageUid}`);
+      const convKey = `ai_conversations_${storageUid}`;
+      const cached = localStorage.getItem(convKey);
       if (cached) {
         const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setConversations(parsed);
+        const { conversations: cleanConvs, changed } = sanitizeConversationMetadataList(parsed);
+        if (changed) {
+          try {
+            localStorage.setItem(convKey, JSON.stringify(cleanConvs));
+          } catch {}
+        }
+        if (cleanConvs.length > 0) {
+          setConversations(cleanConvs);
         }
       }
     } catch {}
@@ -2588,24 +2592,6 @@ export const AiAssistant: React.FC = () => {
             }))
           : undefined;
 
-        const compactDaktariProfiles = daktariProfiles.length > 0
-          ? daktariProfiles.slice(0, 20).map((d: any) => ({
-              id: d.uid || d.id,
-              name: d.fullName || d.name,
-              fullName: d.fullName || d.name,
-              professionalTitle: d.professionalTitle || d.title || 'Daktari wa Mifugo',
-              specialization: d.specialization || d.livestockSpecialties?.[0] || 'Daktari wa Mifugo',
-              livestockSpecialties: Array.isArray(d.livestockSpecialties) ? d.livestockSpecialties : [],
-              livestockTypes: Array.isArray(d.livestockSpecialties) ? d.livestockSpecialties : (Array.isArray(d.livestockTypes) ? d.livestockTypes : []),
-              region: d.region,
-              district: d.district,
-              phone: d.phone,
-              whatsapp: d.whatsapp,
-              isVerified: Boolean(d.isVerified || d.verificationStatus === 'verified' || d.verificationStatus === 'VERIFIED'),
-              verificationStatus: d.verificationStatus,
-            }))
-          : undefined;
-
         const buildRequest = () => {
           if (currentSelectedImage?.file) {
             const formData = new FormData();
@@ -2625,9 +2611,6 @@ export const AiAssistant: React.FC = () => {
             }
             if (compactPublishedShops) {
               formData.append('publishedShops', JSON.stringify(compactPublishedShops));
-            }
-            if (compactDaktariProfiles) {
-              formData.append('daktariProfiles', JSON.stringify(compactDaktariProfiles));
             }
             formData.append('imageAttachment', JSON.stringify({
               fileName: currentSelectedImage.fileName,
@@ -2665,9 +2648,6 @@ export const AiAssistant: React.FC = () => {
             if (compactPublishedShops) {
               formData.append('publishedShops', JSON.stringify(compactPublishedShops));
             }
-            if (compactDaktariProfiles) {
-              formData.append('daktariProfiles', JSON.stringify(compactDaktariProfiles));
-            }
             formData.append('videoAttachment', JSON.stringify({
               id: currentSelectedVideo.id,
               fileName: currentSelectedVideo.fileName,
@@ -2701,7 +2681,6 @@ export const AiAssistant: React.FC = () => {
                 recordEventsMap: activeEventsMap,
                 marketplaceProducts: compactMarketplaceProducts,
                 publishedShops: compactPublishedShops,
-                daktariProfiles: compactDaktariProfiles,
               }),
               signal: abortController.signal,
             });
@@ -2860,11 +2839,11 @@ export const AiAssistant: React.FC = () => {
         }
       }
 
-      // Process Doctor Action if returned by server or detected from context (V1.2G AI ↔ Daktari Handoff)
+      // Process Doctor Action if returned by server or detected from context (V2.1 DIRECTORY_HANDOFF_ONLY)
       let resolvedDoctorAction: AiDoctorAction | undefined = undefined;
       if (data?.doctorAction || (Array.isArray(data?.actions) && data.actions.length > 0)) {
         const rawAction = data.doctorAction || data.actions.find((a: any) => a?.type === 'FIND_DOCTOR');
-        resolvedDoctorAction = validateAndSanitizeDoctorAction(rawAction) || undefined;
+        resolvedDoctorAction = sanitizeDoctorActionForFrontend(rawAction);
       }
 
       // Safe fallback evaluation if server did not attach doctorAction
@@ -2878,7 +2857,7 @@ export const AiAssistant: React.FC = () => {
           farmerPrimaryLivestock: userProfile?.mainLivestock?.[0],
         });
         if (clientDocEval.detected && clientDocEval.action) {
-          resolvedDoctorAction = validateAndSanitizeDoctorAction(clientDocEval.action) || undefined;
+          resolvedDoctorAction = sanitizeDoctorActionForFrontend(clientDocEval.action);
         }
       }
 
@@ -2971,7 +2950,10 @@ export const AiAssistant: React.FC = () => {
         } catch {}
       }
 
-      const botMessage: AiChatMessage = {
+      const sanitizedContextBundle = sanitizeContextBundleForDisplay(data?.contextBundle).bundle;
+      const sanitizedBotActions = sanitizeMessageActions(botActions);
+
+      const rawBotMessage: AiChatMessage = {
         id: `model-${Date.now()}`,
         role: 'model',
         text: botReply,
@@ -2980,14 +2962,14 @@ export const AiAssistant: React.FC = () => {
         personalized: isPersonalized,
         marketplaceRecommendations: marketplaceRecResult,
         doctorAction: resolvedDoctorAction,
-        daktariIntelligence: data?.daktariIntelligence || data?.contextBundle?.daktariIntelligenceResult || undefined,
         historyQuestionResult: resolvedHistoryQuestionResult || undefined,
-        contextBundle: data?.contextBundle || undefined,
+        contextBundle: sanitizedContextBundle,
         visualMarketplaceIntent: resolvedVisualIntent,
         visualMarketplaceQuery: resolvedVisualIntent?.normalizedQuery || undefined,
         structuredVisualMarketplaceQuery: resolvedStructuredQuery || undefined,
-        actions: botActions.length > 0 ? botActions : undefined,
+        actions: sanitizedBotActions,
       };
+      const botMessage: AiChatMessage = sanitizeChatMessageForPolicy(rawBotMessage)?.message || rawBotMessage;
 
       const finalMessages = [...updatedMessages, botMessage];
       setMessages(finalMessages);
@@ -3030,16 +3012,16 @@ export const AiAssistant: React.FC = () => {
           const assistantMsgDoc: AiMessage = {
             messageId: botMessage.id,
             role: 'assistant',
-            content: botReply,
+            content: botMessage.text,
             createdAt: botNowIso,
             personalized: isPersonalized,
             marketplaceRecommendations: marketplaceRecResult,
-            doctorAction: resolvedDoctorAction,
+            doctorAction: botMessage.doctorAction,
             historyQuestionResult: resolvedHistoryQuestionResult || undefined,
-            contextBundle: data?.contextBundle || undefined,
+            contextBundle: botMessage.contextBundle,
             visualMarketplaceIntent: resolvedVisualIntent,
             visualMarketplaceQuery: resolvedVisualIntent?.normalizedQuery || undefined,
-            actions: botActions.length > 0 ? botActions : undefined,
+            actions: botMessage.actions,
           };
 
           const activeUser = auth.currentUser;
@@ -3572,8 +3554,11 @@ export const AiAssistant: React.FC = () => {
               <span className="text-xs">Inapakia mazungumzo...</span>
             </div>
           ) : (
-            messages.map((msg) => {
-              const isUser = msg.role === 'user';
+            messages.map((rawMsg) => {
+              const isUser = rawMsg.role === 'user';
+              const msg = isUser
+                ? rawMsg
+                : (sanitizeChatMessageForPolicy(rawMsg)?.message || rawMsg);
               return (
                 <div
                   key={msg.id}
@@ -3682,18 +3667,9 @@ export const AiAssistant: React.FC = () => {
                       </div>
                     )}
 
-                    {/* Professional Livestock Doctor Action (V1.2G AI ↔ Daktari Handoff & V1.5G Daktari Loop) */}
-                    {!isUser && (msg.doctorAction || msg.daktariIntelligence?.topRecommendation || msg.contextBundle?.daktariIntelligenceResult?.topRecommendation) && (
-                      <AiDoctorActionCta
-                        action={msg.doctorAction || {
-                          type: 'FIND_DOCTOR',
-                          urgency: (msg.daktariIntelligence || msg.contextBundle?.daktariIntelligenceResult)?.query?.emergency ? 'high' : 'normal',
-                          specialty: (msg.daktariIntelligence || msg.contextBundle?.daktariIntelligenceResult)?.query?.specialty,
-                          reason: (msg.daktariIntelligence || msg.contextBundle?.daktariIntelligenceResult)?.handoff?.explanatoryNoteSwahili || 'Ushauri wa daktari wa mifugo unasaidia uamuzi salama.',
-                          autoPrompt: false
-                        }}
-                        daktariIntelligence={msg.daktariIntelligence || msg.contextBundle?.daktariIntelligenceResult}
-                      />
+                    {/* Professional Livestock Doctor Directory Handoff CTA (V2.1 DIRECTORY_HANDOFF_ONLY) */}
+                    {!isUser && msg.doctorAction && (
+                      <AiDoctorActionCta action={msg.doctorAction} />
                     )}
 
                     {/* Visual Marketplace Product Intent CTA & Clarification (V1.3A & V1.3B) */}

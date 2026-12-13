@@ -16,13 +16,19 @@
  * - Idempotent, server-authoritative entitlement activation happens upon verified SUCCESS only.
  */
 
-function getNodeCrypto(): any {
+async function getNodeCryptoAsync(): Promise<any> {
   if (typeof window === 'undefined') {
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       return require('crypto');
     } catch {
-      return null;
+      try {
+        const cryptoModuleName = 'node:' + 'crypto';
+        const mod = await import(/* @vite-ignore */ cryptoModuleName);
+        return mod.default || mod;
+      } catch {
+        return null;
+      }
     }
   }
   return null;
@@ -30,11 +36,14 @@ function getNodeCrypto(): any {
 
 function getNodeBuffer(): any {
   if (typeof window === 'undefined') {
+    if ((globalThis as any).Buffer) {
+      return (globalThis as any).Buffer;
+    }
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
-      return require('node:buffer')?.Buffer || (globalThis as any).Buffer;
+      return require('node:buffer')?.Buffer;
     } catch {
-      return (globalThis as any).Buffer;
+      return null;
     }
   }
   return (globalThis as any).Buffer;
@@ -540,7 +549,7 @@ export class PlusPesaPaymentProvider implements PaymentProvider {
         };
       }
 
-      const nodeCrypto = getNodeCrypto();
+      const nodeCrypto = await getNodeCryptoAsync();
       const nodeBuffer = getNodeBuffer();
       if (!nodeCrypto || !nodeBuffer) {
         return {
