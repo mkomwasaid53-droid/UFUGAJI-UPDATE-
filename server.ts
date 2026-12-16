@@ -197,6 +197,25 @@ import {
   DAKTARI_REGISTRY_AUDITS_COLLECTION
 } from './src/services/daktariRegistryBackendService';
 import {
+  createDaktariFirestoreAdminAdapterFromEnv
+} from './src/services/daktariFirestoreAdminAdapter';
+import {
+  hydrateDaktariRegistryFromFirestore
+} from './src/services/daktariRegistryHydrationService';
+import {
+  createDaktariAccountLinkRouter
+} from './src/services/daktariAccountLinkHttpRouter';
+import {
+  resolveTrustedClientIp
+} from './src/services/daktariAccountLinkRateLimiter';
+import {
+  createPlatformAdminGovernanceAdapterFromEnv,
+  platformAdminGovernanceService
+} from './src/services/platformAdminGovernanceService';
+import {
+  createPlatformAdminGovernanceRouter
+} from './src/services/platformAdminGovernanceHttpRouter';
+import {
   dispatchReportAdminNotification,
   dispatchReportReceivedReporterNotification,
   dispatchReportClosedReporterNotification
@@ -1012,6 +1031,16 @@ try {
 
 async function startServer() {
   const app = express();
+  // Explicit reverse-proxy trust policy: only trust forwarded client IPs when running behind
+  // Cloud Run (K_SERVICE) or when TRUST_PROXY_HOPS is explicitly configured; default false.
+  const configuredProxyHops = Number.parseInt(process.env.TRUST_PROXY_HOPS || '', 10);
+  if (Number.isInteger(configuredProxyHops) && configuredProxyHops > 0) {
+    app.set('trust proxy', configuredProxyHops);
+  } else if (process.env.K_SERVICE) {
+    app.set('trust proxy', 1);
+  } else {
+    app.set('trust proxy', false);
+  }
   const PORT = process.env.PORT && process.env.NODE_ENV === 'production'
     ? parseInt(process.env.PORT, 10)
     : 3000;
@@ -1292,6 +1321,11 @@ async function startServer() {
         platform: isCloudRun ? 'GOOGLE_CLOUD_RUN' : 'EXPRESS_SERVER',
         serviceId: process.env.K_SERVICE || 'local',
         region: 'europe-west1'
+      },
+      daktariRegistry: {
+        state: daktariRegistryBackendService.getReadinessStatus().state,
+        ready: daktariRegistryBackendService.isRegistryReady(),
+        reasonCode: daktariRegistryBackendService.getReadinessStatus().reasonCode
       }
     });
   });
@@ -7675,6 +7709,9 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
   const serverAdClicks: Array<any> = [];
 
   function isAuthoritativePlacementAdmin(req: express.Request): boolean {
+    if ((req as any).verifiedPlatformAdmin?.authorized === true) {
+      return true;
+    }
     return verifyAuthoritativePlacementAdmin(req.headers as Record<string, any>, process.env.NODE_ENV);
   }
 
@@ -8036,6 +8073,38 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
         cb(new Error('Aina ya faili hairuhusiwi. Tumia picha za JPEG, PNG, au WebP pekee.'));
       }
     }
+  });
+
+  // Unified Multi-Admin Verification Middleware for /api/admin/corporate-campaigns*
+  // Recognizes all authorized Admin UIDs in /platformAdminGrants + primary bootstrap Admin via Firebase Admin verifyIdToken().
+  // Rejects local-only mock tokens and spoofed headers with HTTP 401/403 (skips signed preview-image ticket route).
+  app.use('/api/admin/corporate-campaigns', async (req, res, next) => {
+    if (req.path === '/preview-image' && req.method.toUpperCase() === 'GET') {
+      return next();
+    }
+    const adminKey = typeof req.headers['x-admin-secret'] === 'string' ? req.headers['x-admin-secret'] : undefined;
+    const configuredSecret = process.env.UFUGAJI_ADMIN_SERVER_SECRET || process.env.ADMIN_SECRET_KEY;
+    const isServerSecret =
+      (process.env.NODE_ENV === 'test' && adminKey === 'ufugaji-admin-secret-test') ||
+      Boolean(configuredSecret && configuredSecret !== 'ufugaji-admin-secret-test' && adminKey === configuredSecret);
+    if (isServerSecret) {
+      return next();
+    }
+
+    const authResult = await verifyDaktariAdminRequest({
+      headers: req.headers as Record<string, any>,
+      body: req.body as Record<string, any>,
+      clientIp: resolveTrustedClientIp(req),
+      action: `${req.method} ${req.originalUrl}`
+    });
+    if (!authResult.authorized || !authResult.actorAdminUid) {
+      return res.status(authResult.statusCode).json({
+        error: authResult.error || 'Mamlaka ya msimamizi inahitajika (Admin authorization required).',
+        code: authResult.code
+      });
+    }
+    (req as any).verifiedPlatformAdmin = authResult;
+    return next();
   });
 
   // 1. Get All Corporate Campaigns (Admin Only, Authoritative)
@@ -11040,16 +11109,29 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
     }
   });
 
+  // Unified Multi-Admin Verification Middleware for /api/admin/verifications*
+  // Replaces legacy spoofable header/unsigned-JWT extraction with canonical verifyDaktariAdminRequest().
+  app.use('/api/admin/verifications', async (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    const authResult = await verifyDaktariAdminRequest({
+      headers: req.headers as Record<string, any>,
+      body: req.body as Record<string, any>,
+      clientIp: resolveTrustedClientIp(req),
+      action: `${req.method} ${req.originalUrl}`
+    });
+    if (!authResult.authorized || !authResult.actorAdminUid) {
+      return res.status(authResult.statusCode).json({
+        error: authResult.error || 'Ruhusa imekataliwa: Wasimamizi wa jukwaa pekee (Admin) ndio wanaoruhusiwa.',
+        code: authResult.code
+      });
+    }
+    res.locals.verifiedAdminUid = authResult.actorAdminUid;
+    return next();
+  });
+
   // 6. Admin: Get All Verification Applications (Authoritative Collection & Query)
   app.get('/api/admin/verifications', (req, res) => {
     try {
-      const { isAdmin } = extractUserAuthFromRequest(req);
-      if (!isAdmin) {
-        return res.status(403).json({
-          error: 'Ruhusa imekataliwa: Wasimamizi wa jukwaa pekee (Admin) ndio wanaoruhusiwa.'
-        });
-      }
-
       const statusFilter = req.query.status as any;
       const applications = sellerVerificationService.getAllApplications(statusFilter);
 
@@ -11067,13 +11149,6 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
   // 7. Admin: Get Specific Application With Immutable Audit Trail
   app.get('/api/admin/verifications/:verificationId', (req, res) => {
     try {
-      const { isAdmin } = extractUserAuthFromRequest(req);
-      if (!isAdmin) {
-        return res.status(403).json({
-          error: 'Ruhusa imekataliwa: Admin pekee.'
-        });
-      }
-
       const { verificationId } = req.params;
       const application = sellerVerificationService.getVerificationById(verificationId);
       if (!application) {
@@ -11095,16 +11170,9 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
   // 8. Admin: Execute Authoritative Review Decision
   app.post('/api/admin/verifications/:verificationId/review', async (req, res) => {
     try {
-      const { callerUserId, isAdmin } = extractUserAuthFromRequest(req);
-      if (!isAdmin) {
-        return res.status(403).json({
-          error: 'Ruhusa imekataliwa: Wasimamizi wa jukwaa pekee (Admin) ndio wanaoruhusiwa.'
-        });
-      }
-
       const { verificationId } = req.params;
-      const { actionType, details, adminUserId: bodyAdminId } = req.body || {};
-      const adminUid = callerUserId || bodyAdminId || 'admin_system';
+      const { actionType, details } = req.body || {};
+      const adminUid = res.locals.verifiedAdminUid;
 
       if (!actionType) {
         return res.status(400).json({ error: 'Aina ya uamuzi (actionType) inahitajika.' });
@@ -11174,11 +11242,6 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
   // 9. Admin: Query Immutable Audit Trail
   app.get('/api/admin/verifications/audits/:verificationId?', (req, res) => {
     try {
-      const { isAdmin } = extractUserAuthFromRequest(req);
-      if (!isAdmin) {
-        return res.status(403).json({ error: 'Ruhusa imekataliwa: Admin pekee.' });
-      }
-
       const { verificationId } = req.params;
       const sellerUserId = req.query.sellerUserId as string | undefined;
       const auditLogs = sellerVerificationService.getAuditLogs(verificationId, sellerUserId);
@@ -12062,15 +12125,52 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
   // Server-authoritative admin-only endpoints with atomic audit persistence.
   // ========================================================================
 
-  // Note (V2.1 Phase 1C.1 Step 2 Corrective):
-  // Do NOT wire the unauthenticated Firebase Web Client SDK (serverFirestoreDb) as a registry
-  // persistence adapter because Firestore security rules strictly deny all client-SDK writes to
-  // /professionals, /privateProfessionalCredentials, and /daktariRegistryAuditEvents.
-  // Until the Firebase Admin SDK durable persistence adapter is configured (Phase 1C.1 Step 3),
-  // daktariRegistryBackendService remains fail-closed (503 PERSISTENCE_UNAVAILABLE) unless an
-  // explicit durable or test persistence adapter is configured.
+  // Phase 1C.1 — Step 3.2 & Step 3.3: Server-Only Firebase Admin Firestore Adapter,
+  // Cold-Start Authoritative Hydration, and Safe Verification Authority Seeding.
+  // - Never uses Firebase Web Client SDK, local JSON files, or in-memory fallbacks.
+  // - Registry starts in INITIALIZING and only announces READY after hydration succeeds.
+  // - If Admin credentials are unavailable or hydration fails, server stays healthy for
+  //   non-registry routes while Daktari Registry remains strictly fail-closed (HTTP 503).
+  const daktariAdminAdapterInit = createDaktariFirestoreAdminAdapterFromEnv();
+  if (daktariAdminAdapterInit.available && daktariAdminAdapterInit.adapter.isReady()) {
+    daktariRegistryBackendService.setPersistenceAdapter(daktariAdminAdapterInit.adapter, {
+      requireHydration: true
+    });
+    console.log(
+      `[DaktariRegistry] Firebase Admin Firestore adapter wired (mode=${daktariAdminAdapterInit.mode}, project=${daktariAdminAdapterInit.projectId}, reusedAdminApp=${daktariAdminAdapterInit.reusedExistingApp}); starting cold-start hydration...`
+    );
+    await hydrateDaktariRegistryFromFirestore({
+      service: daktariRegistryBackendService,
+      adapter: daktariAdminAdapterInit.adapter,
+      seedAuthorities: true
+    });
+  } else {
+    daktariRegistryBackendService.setPersistenceAdapter(null);
+    const unavailableReason =
+      daktariAdminAdapterInit.available === false
+        ? daktariAdminAdapterInit.reasonCode
+        : 'NOT_READY';
+    console.warn(
+      `[DaktariRegistry] Firebase Admin Firestore adapter unavailable (${unavailableReason}); registry state=UNAVAILABLE (fail-closed HTTP 503).`
+    );
+  }
 
-  // Dedicated Admin Authorization & Rate-Limit Middleware for /api/admin/daktari/*
+  // Admin Governance Corrective: Server-Only Multi-Admin Registry Persistence (/platformAdminGrants)
+  const adminGovAdapterInit = createPlatformAdminGovernanceAdapterFromEnv();
+  if (adminGovAdapterInit.available && adminGovAdapterInit.adapter.isReady()) {
+    platformAdminGovernanceService.setPersistenceAdapter(adminGovAdapterInit.adapter);
+    console.log(
+      `[AdminGovernance] Firebase Admin Firestore adapter wired for /platformAdminGrants (mode=${adminGovAdapterInit.mode}, project=${adminGovAdapterInit.projectId}).`
+    );
+  } else {
+    platformAdminGovernanceService.setPersistenceAdapter(null);
+    console.warn(
+      `[AdminGovernance] Firebase Admin Firestore adapter unavailable; /platformAdminGrants mutations fail-closed (HTTP 503).`
+    );
+  }
+  app.use('/api/admin/governance', createPlatformAdminGovernanceRouter());
+
+  // Dedicated Admin Authorization, Readiness & Rate-Limit Middleware for /api/admin/daktari/*
   app.use('/api/admin/daktari', async (req, res, next) => {
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     const requestId = generateRequestId();
@@ -12079,7 +12179,7 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
     const authResult = await verifyDaktariAdminRequest({
       headers: req.headers as Record<string, any>,
       body: req.body as Record<string, any>,
-      clientIp: req.ip || (req.headers['x-forwarded-for'] as string) || 'local',
+      clientIp: resolveTrustedClientIp(req),
       requestId,
       action: `${req.method} ${req.originalUrl}`
     });
@@ -12090,6 +12190,27 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
         code: authResult.code,
         requestId
       });
+    }
+
+    // Fail-closed readiness check for Admin Registry endpoints
+    try {
+      daktariRegistryBackendService.assertRegistryReadyForRead();
+    } catch (readinessErr: any) {
+      if (readinessErr instanceof DaktariRegistryHttpError) {
+        if (readinessErr.code === 'REGISTRY_INITIALIZING') {
+          res.setHeader('Retry-After', '5');
+        }
+        return res.status(readinessErr.statusCode).json({
+          ok: false,
+          httpStatus: readinessErr.statusCode,
+          errorCode: readinessErr.code,
+          code: readinessErr.code,
+          error: readinessErr.message,
+          registryState: daktariRegistryBackendService.getReadinessStatus().state,
+          requestId
+        });
+      }
+      throw readinessErr;
     }
 
     // Rate-limit administrative mutations
@@ -12128,6 +12249,9 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
     const professionalId = req.params.professionalId || null;
 
     if (err instanceof DaktariRegistryHttpError) {
+      if (err.code === 'REGISTRY_INITIALIZING') {
+        res.setHeader('Retry-After', '5');
+      }
       logDaktariSecurityEvent({
         requestId,
         action,
@@ -12500,7 +12624,7 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
     const action = 'GET_CREDENTIAL_EVIDENCE_FOR_ADMIN';
     try {
       const actorAdminUid = res.locals.daktariAdminUid as string;
-      const result = daktariRegistryBackendService.getCredentialEvidenceForAdmin(
+      const result = await daktariRegistryBackendService.getCredentialEvidenceForAdminAuthoritative(
         actorAdminUid,
         req.params.professionalId
       );
@@ -12644,11 +12768,13 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
     }
   });
 
-  // G. Server-mediated public read of eligible verified professionals (GET /api/daktari/professionals)
+  // G. Server-mediated authoritative public read of eligible verified professionals (GET /api/daktari/professionals)
   app.get('/api/daktari/professionals', async (req, res) => {
     const action = 'LIST_PUBLIC_ELIGIBLE_PROFESSIONALS';
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
     try {
-      const result = daktariRegistryBackendService.listPublicEligibleProfessionals({
+      const result = await daktariRegistryBackendService.listPublicEligibleProfessionalsAuthoritative({
         category: req.query.category as string | undefined,
         region: req.query.region as string | undefined,
         district: req.query.district as string | undefined,
@@ -12664,13 +12790,16 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
     }
   });
 
-  // H. Server-mediated public read of a single eligible professional (GET /api/daktari/professionals/:professionalId)
+  // H. Server-mediated authoritative public read of a single eligible professional (GET /api/daktari/professionals/:professionalId)
   app.get('/api/daktari/professionals/:professionalId', async (req, res) => {
     const action = 'GET_PUBLIC_ELIGIBLE_PROFESSIONAL';
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
     try {
-      const professional = daktariRegistryBackendService.getPublicEligibleProfessionalById(
-        req.params.professionalId
-      );
+      const professional =
+        await daktariRegistryBackendService.getPublicEligibleProfessionalByIdAuthoritative(
+          req.params.professionalId
+        );
       return res.json({
         status: 'ok',
         professional
@@ -12679,6 +12808,21 @@ google.com, pub-3940256099942544, DIRECT, f08c47fec0942fa0
       return handleDaktariApiError(err, req, res, action);
     }
   });
+
+  // I. Phase 1D Step 3 — User Account <-> Professional Profile Linking HTTP Endpoints
+  // Admin:
+  //   - POST /api/admin/daktari/professionals/:professionalId/link-code
+  //   - POST /api/admin/daktari/professionals/:professionalId/link-code/revoke
+  //   - POST /api/admin/daktari/professionals/:professionalId/unlink-account
+  // Authenticated User:
+  //   - POST /api/daktari/account-link/redeem
+  //   - GET  /api/daktari/me/professional
+  //   - POST /api/daktari/me/professional/unlink
+  app.use(
+    createDaktariAccountLinkRouter({
+      getAdapter: () => daktariRegistryBackendService.getDurablePersistenceAdapter()
+    })
+  );
 
   // Explicit API 404 handler: Catch all unmatched /api/* requests so they NEVER fall through to Vite SPA index.html
   app.all('/api/*', (req, res) => {

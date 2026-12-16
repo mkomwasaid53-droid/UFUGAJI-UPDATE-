@@ -763,8 +763,8 @@ async function runPhase1ATests(): Promise<void> {
     REGISTRY_VERIFICATION_STATUSES.length === 7 &&
       REGISTRY_REGISTRATION_STATUSES.length === 4 &&
       VERIFICATION_EVIDENCE_STATUSES.length === 4 &&
-      REGISTRY_AUDIT_EVENT_TYPES.length === 16,
-    'Test 13.6: All status and audit event constant arrays match exact V2.1 Phase 1A + Phase 1C.1 Step 2 counts'
+      REGISTRY_AUDIT_EVENT_TYPES.length === 22,
+    'Test 13.6: All status and audit event constant arrays match exact V2.1 Phase 1A + Phase 1C.1 + Phase 1D Step 2 counts'
   );
 
   console.log('\n====================================================================');

@@ -12,18 +12,27 @@ service cloud.firestore {
       return request.auth != null && request.auth.uid == userId;
     }
     
-    // Helper function to check if user is admin safely (verified custom claims, verified bootstrap admin email, or server-provisioned admin doc)
+    // Helper function to check whether a user's Admin grant has been explicitly revoked server-side
+    function isRevokedPlatformAdmin() {
+      return request.auth != null &&
+        exists(/databases/$(database)/documents/platformAdminGrants/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/platformAdminGrants/$(request.auth.uid)).data.status == 'REVOKED';
+    }
+
+    // Helper function to check if user is an authorized platform Admin safely:
+    // 1. Active server-only `/platformAdminGrants/{uid}` record (`status == 'ACTIVE'`) — supports multiple Admin UIDs without altering User.role
+    // 2. Verified Firebase Auth custom claims (`admin == true` or `role == 'admin'`) when not revoked
+    // 3. Verified primary bootstrap Admin email (`mkomwasaid53@gmail.com`) when not revoked
+    // Never uses `/users/{uid}.role == 'admin'` as sole Admin authority.
     function isAdmin() {
-      return request.auth != null && (
+      return request.auth != null && !isRevokedPlatformAdmin() && (
+        (exists(/databases/$(database)/documents/platformAdminGrants/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/platformAdminGrants/$(request.auth.uid)).data.status == 'ACTIVE') ||
         ('admin' in request.auth.token && request.auth.token.admin == true) ||
         ('role' in request.auth.token && request.auth.token.role == 'admin') ||
         ('email' in request.auth.token &&
          request.auth.token.email == 'mkomwasaid53@gmail.com' &&
-         request.auth.token.get('email_verified', false) == true) ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' &&
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('disabled', false) != true &&
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isSuspended', false) != true)
+         request.auth.token.get('email_verified', false) == true)
       );
     }
 
@@ -330,97 +339,125 @@ service cloud.firestore {
       allow update, delete: if isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid || isAdmin());
     }
 
-    // Livestock & Veterinary Professionals Registry (Daktari Mtaani Kwako V2.1 Phase 1B Final Corrective)
-    // - Direct public reads permitted ONLY when ALL fail-closed eligibility conditions hold:
-    //   1. verificationStatus == 'VERIFIED' (uppercase only; legacy lowercase bypass removed)
-    //   2. registrationStatus == 'ACTIVE'
-    //   3. Canonical recordClassification == 'STANDARD_REGISTRY' and no demo alias / demo ID pattern
-    //   4. No restriction, suspension, rejection, or archive flags
-    //   5. Mandatory authorityStatus == 'ACTIVE' on the professional record (no default 'ACTIVE' fallback)
-    //   6. Valid category-specific verificationAuthority AND the corresponding /verificationAuthorities/{authorityCode}
-    //      document MUST exist and have status == 'ACTIVE' (no fail-open when authority doc is missing)
-    //   7. Non-empty authorityRegistrationNumber and verifiedByAdminUid
-    //   8. Single canonical expiry field: verificationExpiryDate MUST be present, MUST be a Firestore timestamp,
-    //      and MUST satisfy verificationExpiryDate > request.time (no verificationExpiryTimeMs fallback;
-    //      if verificationExpiryTimeMs is also present and conflicts with verificationExpiryDate, read is denied).
-    //   (Category-specific missing-expiry exceptions are evaluated exclusively via server-mediated API).
-    // - Denies all direct client creation, updates, and deletions (managed exclusively via /api/admin/daktari/*).
+    // ========================================================================
+    // Livestock & Veterinary Professionals Registry
+    // (Daktari Mtaani Kwako V2.1 Phase 1C.1 — Step 3.4A Corrective)
+    //
+    // Security architecture:
+    // - Internal collections (/professionals, /professionalCredentials,
+    //   /professionalUniqueRegistryKeys) AND the server-maintained public
+    //   projection (/publicDirectoryProfessionals) are STRICTLY SERVER-ONLY
+    //   via Firebase Admin SDK. Browser clients cannot read or write them.
+    // - All public directory discovery goes exclusively through server APIs
+    //   (GET /api/daktari/professionals and GET /api/daktari/professionals/:id)
+    //   which perform real-time authoritative Firestore eligibility checks
+    //   (verification, evidence, authority status, verification expiry, and
+    //   subscription expiry) and fail closed with HTTP 503 if unavailable.
+    // - /professionalRegistryAudits/{auditEventId} is admin-read only and
+    //   server-write only.
+    // - /verificationAuthorities/{authorityCode} allows public read of
+    //   non-sensitive authority configuration fields only; server-write only.
+    // ========================================================================
+    function isValidDaktariDocId(docId) {
+      return docId is string &&
+        docId.size() >= 1 &&
+        docId.size() <= 128 &&
+        !docId.matches('.*[/\\\\].*');
+    }
+
+    function isSafeVerificationAuthorityDoc(data) {
+      return data.keys().hasAll([
+        'authorityId',
+        'displayName',
+        'authorityType',
+        'applicableCategories',
+        'status'
+      ]) &&
+      data.keys().hasOnly([
+        'authorityId',
+        'displayName',
+        'displayNameSw',
+        'authorityType',
+        'applicableCategories',
+        'requiresRegistrationNumber',
+        'requiresExpiryDate',
+        'officialReferenceUrl',
+        'status',
+        'seededBySystem',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.status in ['ACTIVE', 'INACTIVE'] &&
+      data.applicableCategories is list;
+    }
+
+    // Internal Professional Registry Records (STRICTLY SERVER-ONLY via Firebase Admin SDK)
     match /professionals/{professionalId} {
-      allow read: if isAdmin() || (
-        resource != null &&
-        resource.data.get('verificationStatus', '') == 'VERIFIED' &&
-        resource.data.get('registrationStatus', '') == 'ACTIVE' &&
-        resource.data.get('recordClassification', '') == 'STANDARD_REGISTRY' &&
-        resource.data.get('isDemoRecord', false) != true &&
-        resource.data.get('isDemo', false) != true &&
-        resource.data.get('recordOrigin', 'STANDARD_REGISTRY') == 'STANDARD_REGISTRY' &&
-        resource.data.get('recordSource', 'STANDARD_REGISTRY') == 'STANDARD_REGISTRY' &&
-        resource.data.get('source', 'STANDARD_REGISTRY') == 'STANDARD_REGISTRY' &&
-        !professionalId.matches('^(demo_vet_|demo_|vet-|test_vet_|sample_vet_).*') &&
-        resource.data.get('isRestricted', false) != true &&
-        resource.data.get('isSuspended', false) != true &&
-        resource.data.get('isRejected', false) != true &&
-        resource.data.get('isArchived', false) != true &&
-        resource.data.get('suspensionReason', null) == null &&
-        resource.data.get('rejectionReason', null) == null &&
-        'authorityStatus' in resource.data &&
-        resource.data.authorityStatus == 'ACTIVE' &&
-        'verificationAuthority' in resource.data &&
-        resource.data.verificationAuthority is string &&
-        (
-          (resource.data.get('professionalCategory', '') == 'VETERINARIAN' &&
-           resource.data.verificationAuthority == 'STATUTORY_VETERINARY_COUNCIL') ||
-          (resource.data.get('professionalCategory', '') == 'ANIMAL_HEALTH_PARAPROFESSIONAL' &&
-           resource.data.verificationAuthority in ['PARAPROFESSIONAL_REGULATORY_AUTHORITY', 'LGA_LIVESTOCK_EXTENSION_OFFICE']) ||
-          (resource.data.get('professionalCategory', '') == 'LIVESTOCK_EXTENSION_OFFICER' &&
-           resource.data.verificationAuthority in ['MINISTRY_LIVESTOCK_EXTENSION_AUTHORITY', 'LGA_LIVESTOCK_EXTENSION_OFFICE'])
-        ) &&
-        exists(/databases/$(database)/documents/verificationAuthorities/$(resource.data.verificationAuthority)) &&
-        get(/databases/$(database)/documents/verificationAuthorities/$(resource.data.verificationAuthority)).data.get('status', '') == 'ACTIVE' &&
-        (
-          !('applicableCategories' in get(/databases/$(database)/documents/verificationAuthorities/$(resource.data.verificationAuthority)).data) ||
-          (
-            get(/databases/$(database)/documents/verificationAuthorities/$(resource.data.verificationAuthority)).data.applicableCategories is list &&
-            resource.data.professionalCategory in get(/databases/$(database)/documents/verificationAuthorities/$(resource.data.verificationAuthority)).data.applicableCategories
-          )
-        ) &&
-        resource.data.get('authorityRegistrationNumber', '') is string &&
-        resource.data.authorityRegistrationNumber.size() > 0 &&
-        resource.data.get('verifiedByAdminUid', '') is string &&
-        resource.data.verifiedByAdminUid.size() > 0 &&
-        'verificationExpiryDate' in resource.data &&
-        resource.data.verificationExpiryDate is timestamp &&
-        resource.data.verificationExpiryDate > request.time &&
-        (
-          !('verificationExpiryTimeMs' in resource.data) ||
-          resource.data.verificationExpiryTimeMs == null ||
-          (
-            resource.data.verificationExpiryTimeMs is int &&
-            resource.data.verificationExpiryTimeMs > request.time.toMillis() &&
-            resource.data.verificationExpiryTimeMs == resource.data.verificationExpiryDate.toMillis()
-          )
-        )
-      );
-      allow create, update, delete: if false;
+      allow read, write: if false;
     }
 
-    // Verification Authorities Configuration (V2.1 Phase 1B Corrective)
-    match /verificationAuthorities/{authorityCode} {
-      allow read: if true;
-      allow create, update, delete: if false;
-    }
-
-    // Private Professional Registry Credentials & Evidence Metadata (V2.1 Phase 1B)
-    // Never publicly readable; server-side writes only.
+    // Private Professional Registry Credentials & Evidence Metadata (STRICTLY SERVER-ONLY)
     match /professionalCredentials/{professionalId} {
-      allow read: if isAdmin();
+      allow read, write: if false;
+    }
+
+    // Unique Authority Registration Key Index (STRICTLY SERVER-ONLY)
+    match /professionalUniqueRegistryKeys/{keyHash} {
+      allow read, write: if false;
+    }
+
+    // Authoritative 1:1 User Account <-> Professional Profile Link Index
+    // (Phase 1D Step 2 — STRICTLY SERVER-ONLY via Firebase Admin SDK)
+    match /professionalAccountLinks/{userId} {
+      allow read, write: if false;
+    }
+
+    // One-Time Professional Account Linking Tokens (Opaque Random Selector Keyed)
+    // (Phase 1D Step 2A Corrective — STRICTLY SERVER-ONLY via Firebase Admin SDK)
+    match /professionalLinkTokens/{tokenId} {
+      allow read, write: if false;
+    }
+
+    // Distributed Server-Side Account-Linking Rate-Limit Counters
+    // (Phase 1D Step 3 — STRICTLY SERVER-ONLY via Firebase Admin SDK)
+    match /professionalAccountLinkRateLimits/{bucketKey} {
+      allow read, write: if false;
+    }
+
+    // Authoritative Multi-Admin Grants Registry (Admin Governance Corrective — STRICTLY SERVER-ONLY)
+    // Browser clients can NEVER read, list, create, update, or delete Admin grants directly.
+    match /platformAdminGrants/{adminUid} {
+      allow read, write: if false;
+    }
+
+    // Append-Only Platform Admin Governance Audit Trail (STRICTLY SERVER-ONLY)
+    match /platformAdminAudits/{auditId} {
+      allow read, write: if false;
+    }
+
+    // Append-Only Professional Registry Audit Log (Admin read-only; strictly server-written)
+    match /professionalRegistryAudits/{auditEventId} {
+      allow get: if isValidDaktariDocId(auditEventId) && isAdmin();
+      allow list: if isAdmin();
       allow create, update, delete: if false;
     }
 
-    // Append-Only Professional Registry Audit Log (V2.1 Phase 1B)
-    // Strictly server-written; clients cannot create, modify, or delete audit events.
-    match /professionalRegistryAudits/{auditEventId} {
-      allow read: if isAdmin();
+    // Verification Authorities Configuration (Public read of non-sensitive fields; server-written only)
+    match /verificationAuthorities/{authorityCode} {
+      allow get: if isValidDaktariDocId(authorityCode) &&
+        resource != null &&
+        isSafeVerificationAuthorityDoc(resource.data);
+      allow list: if resource != null &&
+        isSafeVerificationAuthorityDoc(resource.data);
+      allow create, update, delete: if false;
+    }
+
+    // Public Directory Projection Collection (Step 3.4A Corrective — STRICTLY SERVER-ONLY)
+    // Browser clients cannot directly read or write projections; all public directory reads
+    // must go through server API endpoints (/api/daktari/professionals) which enforce
+    // real-time authoritative Firestore eligibility checks.
+    match /publicDirectoryProfessionals/{professionalId} {
+      allow read: if false;
       allow create, update, delete: if false;
     }
 
@@ -1266,6 +1303,11 @@ service cloud.firestore {
     match /staging_corporateCampaignReleaseGate/{gateId} {
       allow read: if isAdmin();
       allow write: if false;
+    }
+
+    // Default-deny catch-all: any unmatched path is strictly blocked
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

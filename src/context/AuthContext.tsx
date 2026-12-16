@@ -1,7 +1,9 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import {
   User as FirebaseUser,
+  EmailAuthProvider,
   createUserWithEmailAndPassword,
+  reauthenticateWithCredential,
   signInWithEmailAndPassword,
   signOut as fbSignOut,
   onAuthStateChanged,
@@ -10,9 +12,10 @@ import {
 import { doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
 import { auth, db } from '../lib/firebase';
 import { classifyFirestoreError } from '../utils/firestoreErrorClassifier';
-import { createAdminMockJwt } from '../utils/authUtils';
 import { UserProfile, UserRole } from '../types';
 import { SellerProfile } from '../types/marketplace';
+import { adminGovernanceClientService } from '../services/adminGovernanceClientService';
+import type { PlatformAdminLevel } from '../types/adminGovernance';
 
 interface AuthContextType {
   currentUser: FirebaseUser | any | null;
@@ -22,7 +25,15 @@ interface AuthContextType {
   sellerProfile: SellerProfile | null;
   role: UserRole | null;
   loading: boolean;
+  /** True once Firebase Auth SDK has completed its initial session restoration callback. */
+  firebaseAuthReady: boolean;
+  /** True ONLY when a genuine Firebase Auth SDK user (`auth.currentUser`) is signed in. */
+  hasFirebaseSession: boolean;
+  /** True once server-authoritative Admin status verification has completed for the current Firebase user. */
+  adminStatusReady: boolean;
   isAdmin: boolean;
+  isSuperAdmin: boolean;
+  adminLevel: PlatformAdminLevel | null;
   isSeller: boolean;
   isFarmer: boolean;
   hasSellerCapability: boolean;
@@ -36,9 +47,11 @@ interface AuthContextType {
     livestockTypes?: string[]
   ) => Promise<void>;
   login: (email: string, password: string) => Promise<void>;
+  reauthenticateWithPassword: (password: string) => Promise<void>;
   loginAsAdmin: () => Promise<void>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
+  refreshAdminStatus: () => Promise<void>;
   saveProfile: (updatedData: Partial<UserProfile>) => Promise<void>;
   saveSellerProfileState: (sellerData: Partial<SellerProfile>) => Promise<SellerProfile>;
   updateUserRole: (newRole: UserRole) => Promise<void>;
@@ -66,6 +79,18 @@ async function safeFirestoreGet<T>(promise: Promise<T>, timeoutMs = 2500): Promi
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [firebaseAuthReady, setFirebaseAuthReady] = useState<boolean>(false);
+  const [adminStatusReady, setAdminStatusReady] = useState<boolean>(false);
+  const [serverAdminStatus, setServerAdminStatus] = useState<{
+    isAdmin: boolean;
+    isSuperAdmin: boolean;
+    adminLevel: PlatformAdminLevel | null;
+  }>({
+    isAdmin: false,
+    isSuperAdmin: false,
+    adminLevel: null
+  });
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [sellerProfile, setSellerProfile] = useState<SellerProfile | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -191,67 +216,57 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return null;
   };
 
-  const ensureUserWithMethods = (u: any): any => {
-    if (!u) return null;
-    if (typeof u.getIdToken === 'function') {
-      const origGetIdToken = u.getIdToken.bind(u);
-      return {
-        ...u,
-        getIdToken: async () => {
-          try {
-            const tok = await origGetIdToken();
-            if (tok && typeof tok === 'string' && !tok.startsWith('admin_mock_token_')) {
-              return tok;
-            }
-          } catch {}
-          if (u.email?.toLowerCase() === 'mkomwasaid53@gmail.com') {
-            return createAdminMockJwt(u.email, u.uid);
-          }
-          return '';
-        }
-      };
+  // Fetch server-authoritative Admin status from `/api/admin/governance/me` using a genuine Firebase ID token.
+  // Never trusts localStorage or `/users/{uid}.role` alone, and never mutates User.role.
+  const verifyServerAdminStatus = async (user: FirebaseUser | null) => {
+    if (!user) {
+      setServerAdminStatus({ isAdmin: false, isSuperAdmin: false, adminLevel: null });
+      setAdminStatusReady(true);
+      return;
     }
-    return {
-      ...u,
-      getIdToken: async () => createAdminMockJwt(u.email || 'mkomwasaid53@gmail.com', u.uid || 'admin_mkomwasaid53')
-    };
+
+    setAdminStatusReady(false);
+    try {
+      const me = await adminGovernanceClientService.fetchMyAdminStatus();
+      setServerAdminStatus({
+        isAdmin: Boolean(me.isAdmin),
+        isSuperAdmin: Boolean(me.isSuperAdmin),
+        adminLevel: me.adminLevel ?? null
+      });
+    } catch {
+      // Fail closed for all non-bootstrap accounts; verified primary bootstrap Admin retains safe continuity
+      const isBootstrapPrimary =
+        user.email?.toLowerCase() === 'mkomwasaid53@gmail.com' && user.emailVerified === true;
+      setServerAdminStatus(
+        isBootstrapPrimary
+          ? { isAdmin: true, isSuperAdmin: true, adminLevel: 'SUPER_ADMIN' }
+          : { isAdmin: false, isSuperAdmin: false, adminLevel: null }
+      );
+    } finally {
+      setAdminStatusReady(true);
+    }
   };
 
-
   useEffect(() => {
-    // Check for saved admin session in localStorage first
+    // Admin Governance Corrective: Never hydrate legacy local-only Admin sessions from localStorage.
     try {
-      const savedAdmin = localStorage.getItem('ufugaji_admin_session');
-      if (savedAdmin) {
-        const parsed = JSON.parse(savedAdmin);
-        if (parsed?.profile?.email?.toLowerCase() === 'mkomwasaid53@gmail.com') {
-          setCurrentUser(ensureUserWithMethods(parsed.user));
-          setUserProfile(parsed.profile);
-        }
-      }
+      localStorage.removeItem('ufugaji_admin_session');
     } catch {}
 
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (user) {
+        setFirebaseUser(user);
         setCurrentUser(user);
-        await fetchUserProfile(user);
+        await Promise.all([fetchUserProfile(user), verifyServerAdminStatus(user)]);
       } else {
-        // If Firebase Auth has no user, check if admin session is present
-        try {
-          const savedAdmin = localStorage.getItem('ufugaji_admin_session');
-          if (savedAdmin) {
-            const parsed = JSON.parse(savedAdmin);
-            if (parsed?.profile?.email?.toLowerCase() === 'mkomwasaid53@gmail.com') {
-              setCurrentUser(ensureUserWithMethods(parsed.user));
-              setUserProfile(parsed.profile);
-              setLoading(false);
-              return;
-            }
-          }
-        } catch {}
+        setFirebaseUser(null);
+        setCurrentUser(null);
         setUserProfile(null);
         setSellerProfile(null);
+        setServerAdminStatus({ isAdmin: false, isSuperAdmin: false, adminLevel: null });
+        setAdminStatusReady(true);
       }
+      setFirebaseAuthReady(true);
       setLoading(false);
     });
 
@@ -339,65 +354,60 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
 
-      await fetchUserProfile(userCredential.user);
+      // Genuine Firebase sign-in supersedes any legacy local-only admin session
+      try {
+        localStorage.removeItem('ufugaji_admin_session');
+        localStorage.removeItem('ufugaji_active_uid');
+      } catch {}
+
+      // Acquire a fresh genuine Firebase ID token through the established SDK before returning
+      try {
+        await userCredential.user.getIdToken(true);
+      } catch {
+        // Non-fatal here; downstream authenticated requests also acquire/refresh via SDK
+      }
+
+      setFirebaseUser(userCredential.user);
+      setCurrentUser(userCredential.user);
+      setFirebaseAuthReady(true);
+      await Promise.all([
+        fetchUserProfile(userCredential.user),
+        verifyServerAdminStatus(userCredential.user)
+      ]);
     } finally {
       setLoading(false);
     }
   };
 
-  const loginAsAdmin = async () => {
-    setLoading(true);
-    try {
-      const adminEmail = 'mkomwasaid53@gmail.com';
-      const adminUid = 'admin_mkomwasaid53';
-      const now = new Date().toISOString();
-      const adminProfile: UserProfile = {
-        uid: adminUid,
-        email: adminEmail,
-        role: 'admin',
-        displayName: 'Said Mkomwa (Admin)',
-        name: 'Said Mkomwa (Admin)',
-        phone: '+255 700 000 000',
-        location: 'Dar es Salaam',
-        region: 'Dar es Salaam',
-        mainLivestock: ['kuku', 'ngombe'],
-        livestockTypes: ['Kuku wa Kienyeji', 'Ng\'ombe wa Maziwa'],
-        farmingType: 'kuku',
-        createdAt: now,
-        updatedAt: now,
-      };
-
-      const mockAdminUser: any = {
-        uid: adminUid,
-        email: adminEmail,
-        displayName: 'Said Mkomwa (Admin)',
-        emailVerified: true,
-        getIdToken: async () => createAdminMockJwt(adminEmail, adminUid),
-      };
-
-
-      setCurrentUser(mockAdminUser);
-      setUserProfile(adminProfile);
-      setSellerProfile(null);
-
-      try {
-        localStorage.setItem('ufugaji_admin_session', JSON.stringify({
-          user: mockAdminUser,
-          profile: adminProfile,
-          timestamp: Date.now()
-        }));
-        localStorage.setItem('ufugaji_active_uid', adminUid);
-      } catch {}
-
-      try {
-        const userDocRef = doc(db, 'users', adminUid);
-        await setDoc(userDocRef, adminProfile, { merge: true });
-      } catch (e) {
-        console.debug('Firestore sync notice for admin session:', e);
-      }
-    } finally {
-      setLoading(false);
+  /**
+   * Re-authenticates the currently signed-in Firebase user using the official Firebase Auth SDK
+   * (`reauthenticateWithCredential`) and forces a fresh Firebase ID token refresh (`getIdToken(true)`).
+   * Never simulates fresh authentication in the browser and never mutates `User.role`.
+   */
+  const reauthenticateWithPassword = async (password: string): Promise<void> => {
+    const firebaseUser = auth.currentUser;
+    if (!firebaseUser || !firebaseUser.email) {
+      throw new Error(
+        'Akaunti yako haijaingia kupitia Firebase Auth kwa barua pepe na nenosiri. Tafadhali toka na uingie tena.'
+      );
     }
+    if (!password || !password.trim()) {
+      throw new Error('Tafadhali weka nenosiri lako la sasa ili kuthibitisha utambulisho.');
+    }
+    const credential = EmailAuthProvider.credential(firebaseUser.email, password);
+    await reauthenticateWithCredential(firebaseUser, credential);
+    await firebaseUser.getIdToken(true);
+  };
+
+  // Disabled legacy local-only Admin shortcut: all Admins MUST authenticate via genuine Firebase Auth.
+  const loginAsAdmin = async () => {
+    throw new Error(
+      'Uthibitisho halisi wa Firebase Auth unahitajika. Tafadhali ingia kupitia /login kwa barua pepe na nenosiri.'
+    );
+  };
+
+  const refreshAdminStatus = async () => {
+    await verifyServerAdminStatus(firebaseUser);
   };
 
   const logout = async () => {
@@ -410,6 +420,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         await fbSignOut(auth);
       } catch {}
+      setFirebaseUser(null);
       setUserProfile(null);
       setSellerProfile(null);
       setCurrentUser(null);
@@ -554,11 +565,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const isVerifiedBootstrapAdmin =
-    currentUser?.email?.toLowerCase() === 'mkomwasaid53@gmail.com' &&
-    currentUser?.emailVerified === true;
-  const role = userProfile?.role || (isVerifiedBootstrapAdmin ? 'admin' : (currentUser ? 'farmer' : null));
-  const isAdmin = role === 'admin' || isVerifiedBootstrapAdmin;
+  // Ordinary User.role stays intact (including 'farmer' for delegated multi-Admins).
+  const role: UserRole | null = userProfile?.role || (currentUser ? 'farmer' : null);
+
+  // Admin state is strictly gated on a genuine Firebase Auth session + server-verified Admin grant.
+  // Never trusts localStorage sessions or User.role === 'admin' alone.
+  const hasFirebaseSession = Boolean(firebaseUser);
+  const isAdmin = hasFirebaseSession && serverAdminStatus.isAdmin;
+  const isSuperAdmin = hasFirebaseSession && serverAdminStatus.isSuperAdmin;
+  const adminLevel = hasFirebaseSession ? serverAdminStatus.adminLevel : null;
 
   // Deterministic Seller Capability Check:
   // Seller capability is active if sellerProfile exists and has a businessName/location
@@ -568,27 +583,32 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Farmer capability is ALWAYS ACTIVE for all users who use My Assistant or have an account
   const isFarmer = Boolean(currentUser);
 
-  const resolvedCurrentUser = ensureUserWithMethods(currentUser);
-
   return (
     <AuthContext.Provider
       value={{
-        currentUser: resolvedCurrentUser,
-        user: resolvedCurrentUser,
+        currentUser,
+        user: currentUser,
         userProfile,
         profile: userProfile,
         sellerProfile,
         role,
         loading,
+        firebaseAuthReady,
+        hasFirebaseSession,
+        adminStatusReady,
         isAdmin,
+        isSuperAdmin,
+        adminLevel,
         isSeller,
         isFarmer,
         hasSellerCapability,
         signup,
         login,
+        reauthenticateWithPassword,
         loginAsAdmin,
         logout,
         refreshProfile,
+        refreshAdminStatus,
         saveProfile,
         saveSellerProfileState,
         updateUserRole,

@@ -1,11 +1,48 @@
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { Sprout, Mail, Lock, LogIn, AlertCircle, Loader2, Eye, EyeOff } from 'lucide-react';
+import {
+  Sprout,
+  Mail,
+  Lock,
+  LogIn,
+  AlertCircle,
+  Loader2,
+  Eye,
+  EyeOff,
+  ShieldCheck
+} from 'lucide-react';
+import {
+  resolveLoginReason,
+  resolveSafeReturnTo,
+  shouldLoginPageAutoRedirect
+} from '../utils/authRedirectUtils';
 
-export const Login: React.FC = () => {
-  const { login, currentUser } = useAuth();
+export interface LoginViewProps {
+  login: (email: string, password: string) => Promise<void>;
+  loading: boolean;
+  firebaseAuthReady: boolean;
+  hasFirebaseSession: boolean;
+}
+
+export const LoginView: React.FC<LoginViewProps> = ({
+  login,
+  loading,
+  firebaseAuthReady,
+  hasFirebaseSession
+}) => {
   const navigate = useNavigate();
+  const location = useLocation();
+
+  const safeReturnTo = resolveSafeReturnTo({
+    search: location.search,
+    state: location.state,
+    fallback: '/'
+  });
+  const loginReason = resolveLoginReason({
+    search: location.search,
+    state: location.state
+  });
 
   const [email, setEmail] = useState(() => {
     try {
@@ -26,12 +63,30 @@ export const Login: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // If already logged in, redirect
+  // Redirect ONLY after Firebase Auth initialization finishes AND a genuine Firebase session
+  // is established. Legacy local-only sessions (`hasFirebaseSession === false`) never bounce
+  // away from Login, and intentional Admin returnTo destinations are always preserved.
   React.useEffect(() => {
-    if (currentUser) {
-      navigate('/', { replace: true });
+    if (
+      shouldLoginPageAutoRedirect({
+        loading,
+        firebaseAuthReady,
+        hasFirebaseSession,
+        loginReason,
+        isSubmitting
+      })
+    ) {
+      navigate(safeReturnTo, { replace: true });
     }
-  }, [currentUser, navigate]);
+  }, [
+    loading,
+    firebaseAuthReady,
+    hasFirebaseSession,
+    loginReason,
+    isSubmitting,
+    safeReturnTo,
+    navigate
+  ]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -58,19 +113,28 @@ export const Login: React.FC = () => {
         } catch {}
       }
 
-      navigate('/', { replace: true });
+      navigate(safeReturnTo, { replace: true });
     } catch (err: any) {
-      console.error('Hitilafu wakati wa kuingia:', err);
+      console.error('Hitilafu wakati wa kuingia:', err?.code || 'auth_error');
       let swahiliMessage = 'Imeshindikana kuingia. Tafadhali hakiki barua pepe na nenosiri lako.';
-      if (err.code === 'auth/user-not-found' || err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
+      if (
+        err?.code === 'auth/user-not-found' ||
+        err?.code === 'auth/wrong-password' ||
+        err?.code === 'auth/invalid-credential' ||
+        err?.code === 'auth/invalid-login-credentials'
+      ) {
         swahiliMessage = 'Barua pepe au nenosiri si sahihi.';
-      } else if (err.code === 'auth/invalid-email') {
+      } else if (err?.code === 'auth/invalid-email') {
         swahiliMessage = 'Muundo wa barua pepe si sahihi.';
-      } else if (err.code === 'auth/too-many-requests') {
+      } else if (err?.code === 'auth/too-many-requests') {
         swahiliMessage = 'Umejaribu mara nyingi sana. Tafadhali subiri kidogo kisha ujaribu tena.';
-      } else if (err.code === 'auth/network-request-failed' || (err.message && err.message.includes('network-request-failed'))) {
-        swahiliMessage = 'Hitilafu ya muunganisho wa intaneti. Tafadhali hakikisha kifaa chako kimeunganishwa kwenye mtandao kisha ujaribu tena.';
-      } else if (err.code === 'auth/user-disabled') {
+      } else if (
+        err?.code === 'auth/network-request-failed' ||
+        (err?.message && err.message.includes('network-request-failed'))
+      ) {
+        swahiliMessage =
+          'Hitilafu ya muunganisho wa intaneti. Tafadhali hakikisha kifaa chako kimeunganishwa kwenye mtandao kisha ujaribu tena.';
+      } else if (err?.code === 'auth/user-disabled') {
         swahiliMessage = 'Akaunti hii imefungwa au kusimamishwa. Tafadhali wasiliana na msimamizi.';
       }
       setError(swahiliMessage);
@@ -78,6 +142,11 @@ export const Login: React.FC = () => {
       setIsSubmitting(false);
     }
   };
+
+  const isReturningToAdmin =
+    safeReturnTo.startsWith('/admin') ||
+    safeReturnTo.startsWith('/readiness') ||
+    safeReturnTo.startsWith('/admin-readiness');
 
   return (
     <div className="flex-1 p-5 flex flex-col justify-center max-w-sm mx-auto w-full">
@@ -88,13 +157,42 @@ export const Login: React.FC = () => {
         </div>
         <h2 className="text-2xl font-bold text-stone-900 tracking-tight">Ingia kwenye Akaunti</h2>
         <p className="text-xs text-stone-600">
-          Karibu tena kwenye mtandao wa wafugaji wa <strong className="text-emerald-800 font-semibold">UFUGAJI UPDATE</strong>
+          Karibu tena kwenye mtandao wa wafugaji wa{' '}
+          <strong className="text-emerald-800 font-semibold">UFUGAJI UPDATE</strong>
         </p>
       </div>
 
+      {/* Contextual Notice for Genuine Firebase Admin / Session Re-authentication */}
+      {(loginReason === 'firebase_auth_required' ||
+        loginReason === 'session_expired' ||
+        isReturningToAdmin) && (
+        <div
+          role="status"
+          data-testid="login-firebase-auth-notice"
+          className="mb-4 p-3.5 bg-amber-50 border border-amber-200 rounded-xl flex items-start space-x-2 text-amber-950 text-xs leading-relaxed"
+        >
+          <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold">
+              {loginReason === 'session_expired'
+                ? 'Kipindi cha Uthibitisho Kimeisha Muda'
+                : 'Uthibitisho Halisi wa Firebase Auth Unahitajika'}
+            </p>
+            <p className="text-[11px] text-amber-900 mt-0.5">
+              {isReturningToAdmin
+                ? 'Ingia kwa barua pepe na nenosiri lako halisi ili kurudi moja kwa moja kwenye Paneli ya Msimamizi.'
+                : 'Tafadhali ingia kwa barua pepe na nenosiri lako halisi ili kuendelea.'}
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Error Banner */}
       {error && (
-        <div className="mb-4 p-3.5 bg-red-50 border border-red-200 rounded-xl flex items-start space-x-2 text-red-800 text-xs">
+        <div
+          role="alert"
+          className="mb-4 p-3.5 bg-red-50 border border-red-200 rounded-xl flex items-start space-x-2 text-red-800 text-xs"
+        >
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
           <span>{error}</span>
         </div>
@@ -122,7 +220,10 @@ export const Login: React.FC = () => {
         </div>
 
         <div>
-          <label className="block text-xs font-semibold text-stone-700 mb-1.5" htmlFor="login-password">
+          <label
+            className="block text-xs font-semibold text-stone-700 mb-1.5"
+            htmlFor="login-password"
+          >
             Nenosiri (Password)
           </label>
           <div className="relative">
@@ -201,5 +302,17 @@ export const Login: React.FC = () => {
         </p>
       </div>
     </div>
+  );
+};
+
+export const Login: React.FC = () => {
+  const { login, loading, firebaseAuthReady, hasFirebaseSession } = useAuth();
+  return (
+    <LoginView
+      login={login}
+      loading={loading}
+      firebaseAuthReady={firebaseAuthReady}
+      hasFirebaseSession={hasFirebaseSession}
+    />
   );
 };

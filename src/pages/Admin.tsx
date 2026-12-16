@@ -42,6 +42,7 @@ import { AdminSellerMonetization } from '../components/marketplace/AdminSellerMo
 import { AdminGumzoGroupManagement } from '../components/admin/AdminGumzoGroupManagement';
 import { AdminAdPlacementGovernance } from '../components/admin/AdminAdPlacementGovernance';
 import { AdminCorporateCampaignManagement } from '../components/admin/AdminCorporateCampaignManagement';
+import { AdminAccessGovernancePanel } from '../components/admin/AdminAccessGovernancePanel';
 
 export const Admin: React.FC = () => {
   const { currentUser, role, isAdmin } = useAuth();
@@ -51,15 +52,17 @@ export const Admin: React.FC = () => {
   const location = useLocation();
   const isReadinessRoute = location.pathname.includes('readiness');
 
-  const [activeTab, setActiveTab] = useState<'readiness' | 'users' | 'payment_settings' | 'ai_premium' | 'doctors' | 'sellers' | 'market' | 'community' | 'stats'>(() => {
+  const [activeTab, setActiveTab] = useState<'readiness' | 'users' | 'admins' | 'payment_settings' | 'ai_premium' | 'doctors' | 'sellers' | 'market' | 'community' | 'stats'>(() => {
     if (isReadinessRoute || urlTab === 'readiness' || urlTab === 'ads' || urlTab === 'compliance' || urlTab === 'ad_readiness') return 'readiness';
     if (urlTab === 'payment_settings' || urlTab === 'payments' || urlTab === 'payment') return 'payment_settings';
     if (urlTab === 'ai_premium') return 'ai_premium';
     if (urlTab === 'doctors') return 'doctors';
+    if (urlTab === 'admins' || urlTab === 'admin_access') return 'admins';
     if (urlTab === 'sellers') return 'sellers';
     if (urlTab === 'market') return 'market';
     if (urlTab === 'community' || urlTab === 'gumzo' || urlTab === 'groups') return 'community';
     if (urlTab === 'stats') return 'stats';
+    if (urlTab === 'users') return 'users';
     return 'readiness'; // Default to readiness if requested or default
   });
 
@@ -73,6 +76,8 @@ export const Admin: React.FC = () => {
       setActiveTab('ai_premium');
     } else if (urlTab === 'doctors') {
       setActiveTab('doctors');
+    } else if (urlTab === 'admins' || urlTab === 'admin_access') {
+      setActiveTab('admins');
     } else if (urlTab === 'sellers') {
       setActiveTab('sellers');
     } else if (urlTab === 'market') {
@@ -86,7 +91,7 @@ export const Admin: React.FC = () => {
     }
   }, [urlTab, isReadinessRoute]);
 
-  const handleTabSelect = (tab: 'readiness' | 'users' | 'payment_settings' | 'ai_premium' | 'doctors' | 'sellers' | 'market' | 'community' | 'stats') => {
+  const handleTabSelect = (tab: 'readiness' | 'users' | 'admins' | 'payment_settings' | 'ai_premium' | 'doctors' | 'sellers' | 'market' | 'community' | 'stats') => {
     setActiveTab(tab);
     setSearchParams({ tab }, { replace: true });
   };
@@ -229,13 +234,13 @@ export const Admin: React.FC = () => {
             type="button"
             onClick={() => handleTabSelect('users')}
             className={`p-3 rounded-xl transition-all text-left flex items-start gap-2.5 cursor-pointer ${
-              activeTab === 'users' || activeTab === 'doctors'
+              activeTab === 'users' || activeTab === 'doctors' || activeTab === 'admins'
                 ? 'bg-white shadow-sm ring-2 ring-amber-500/80 text-stone-900'
                 : 'bg-white/60 hover:bg-white text-stone-600 hover:text-stone-900'
             }`}
           >
             <div className={`p-2 rounded-lg ${
-              activeTab === 'users' || activeTab === 'doctors'
+              activeTab === 'users' || activeTab === 'doctors' || activeTab === 'admins'
                 ? 'bg-emerald-600 text-white'
                 : 'bg-stone-100 text-stone-600'
             }`}>
@@ -359,7 +364,7 @@ export const Admin: React.FC = () => {
           )}
 
           {/* Users & Pros sub-tabs */}
-          {(activeTab === 'users' || activeTab === 'doctors') && (
+          {(activeTab === 'users' || activeTab === 'doctors' || activeTab === 'admins') && (
             <>
               <button
                 onClick={() => handleTabSelect('users')}
@@ -383,6 +388,19 @@ export const Admin: React.FC = () => {
               >
                 <Stethoscope className="w-3.5 h-3.5" />
                 <span>Uhakiki wa Madaktari</span>
+              </button>
+
+              <button
+                id="admin-tab-admins-btn"
+                onClick={() => handleTabSelect('admins')}
+                className={`py-1.5 px-3 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                  activeTab === 'admins'
+                    ? 'bg-amber-700 text-white shadow-xs'
+                    : 'text-stone-600 hover:bg-stone-200/70 hover:text-stone-900'
+                }`}
+              >
+                <Shield className="w-3.5 h-3.5" />
+                <span>Wasimamizi (Admin Access)</span>
               </button>
             </>
           )}
@@ -436,6 +454,11 @@ export const Admin: React.FC = () => {
       {/* Tab Content: Doctors Review */}
       {activeTab === 'doctors' && (
         <AdminDoctorReview />
+      )}
+
+      {/* Tab Content: Multi-Admin Access Governance */}
+      {activeTab === 'admins' && (
+        <AdminAccessGovernancePanel />
       )}
 
       {/* Tab Content: Sellers Verification Review (V1.6A) */}

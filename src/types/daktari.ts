@@ -152,7 +152,7 @@ export type VerificationAuthorityType =
   | 'ACCREDITED_INSTITUTION'
   | 'OTHER_AUTHORIZED_BODY';
 
-export type AuthorityConfigurationStatus = 'ACTIVE' | 'INACTIVE';
+export type AuthorityConfigurationStatus = 'ACTIVE' | 'INACTIVE' | 'UNCONFIGURED';
 
 export interface VerificationAuthorityConfig {
   authorityId: string;
@@ -164,6 +164,9 @@ export interface VerificationAuthorityConfig {
   requiresExpiryDate: boolean;
   officialReferenceUrl?: string | null;
   status: AuthorityConfigurationStatus;
+  seededBySystem?: boolean;
+  createdAt?: FirestoreTimestampValue;
+  updatedAt?: FirestoreTimestampValue;
 }
 
 /**
@@ -208,6 +211,12 @@ export interface ProfessionalRegistryRecord {
   // Contact & presentation
   phone: string;
   whatsapp?: string;
+  /**
+   * Explicit professional consent / admin approval for sharing contact details publicly.
+   * When explicitly `false`, `publicPhone` and `publicWhatsapp` are omitted (`null`) from
+   * public directory projections and public API responses.
+   */
+  publicContactSharingApproved?: boolean;
   bio: string;
   profileImage?: string;
 
@@ -243,6 +252,16 @@ export interface ProfessionalRegistryRecord {
   suspensionReason?: string | null;
   rejectionReason?: string | null;
   authorityStatus?: AuthorityConfigurationStatus;
+
+  // V2.1 Phase 1D Account-Linking Metadata (Server-only; never exposed on public projections)
+  accountLinkStatus?: ProfessionalRegistryAccountLinkState;
+  accountLinkedAt?: FirestoreTimestampValue | null;
+  accountUnlinkedAt?: FirestoreTimestampValue | null;
+  accountLinkMethod?: ProfessionalAccountLinkMethod | null;
+  accountLinkedByActorUid?: string | null;
+  activeLinkTokenId?: string | null;
+  /** @deprecated Legacy Step 2 pointer retained for backward compatibility; always cleared to null on Step 2A mutations. */
+  activeLinkTokenHash?: string | null;
 
   // Timestamps
   createdAt: FirestoreTimestampValue;
@@ -359,7 +378,15 @@ export type ProfessionalRegistryAuditEventType =
   | 'REGISTRATION_ACTIVATED'
   | 'REGISTRATION_DEACTIVATED'
   | 'VERIFICATION_EXPIRED'
-  | 'PROFESSIONAL_ARCHIVED';
+  | 'PROFESSIONAL_ARCHIVED'
+  | 'ACCOUNT_LINK_CODE_ISSUED'
+  | 'ACCOUNT_LINK_CODE_REVOKED'
+  | 'ACCOUNT_LINK_FAILED_ATTEMPT'
+  | 'ACCOUNT_LINKED'
+  | 'ACCOUNT_UNLINKED_BY_USER'
+  | 'ACCOUNT_UNLINKED_BY_ADMIN';
+
+export type ProfessionalAuditActorType = 'ADMIN' | 'USER' | 'SYSTEM';
 
 export type SafeAuditPrimitive = string | number | boolean | null;
 export type SafeAuditValue = SafeAuditPrimitive | SafeAuditPrimitive[];
@@ -369,11 +396,16 @@ export interface ProfessionalRegistryAuditEvent {
   professionalId: string;
   evidenceId?: string | null;
   action?: string | null;
-  actorAdminUid: string;
+  actorType?: ProfessionalAuditActorType;
+  actorUid?: string | null;
+  actorAdminUid: string | null;
   eventType: ProfessionalRegistryAuditEventType;
   timestamp: FirestoreTimestampValue;
   reason: string;
   changedFields: string[];
+  tokenId?: string | null;
+  targetUserId?: string | null;
+  linkMethod?: ProfessionalAccountLinkMethod | null;
   previousValues?: Record<string, SafeAuditValue>;
   newValues?: Record<string, SafeAuditValue>;
 }
@@ -428,9 +460,9 @@ export interface ProfessionalProfile {
   isDemoRecord?: boolean;
 
   // Monetization & Subscription Architecture (Legacy fields — NEVER grant verification)
-  registrationFee: number; // 5000 Tsh
-  registrationPaymentStatus: RegistrationPaymentStatus;
-  subscriptionStatus: SubscriptionStatus;
+  registrationFee?: number; // 5000 Tsh (internal/onboarding only; omitted on public directory projections)
+  registrationPaymentStatus?: RegistrationPaymentStatus;
+  subscriptionStatus?: SubscriptionStatus;
   subscriptionStart?: string | null;
   subscriptionEnd?: string | null;
   freeTrialStart?: string | null;
@@ -462,4 +494,734 @@ export interface DoctorFilterOptions {
   emergencyOnly?: boolean;
   verifiedOnly?: boolean;
 }
+
+// ============================================================================
+// PHASE 1C.1 — STEP 3.1: REGISTRY PERSISTENCE FOUNDATION TYPES
+// Canonical collection names, deterministic SHA-256 unique registration keys,
+// duplicate conflict structures, and server-only durable persistence contract.
+// ============================================================================
+
+export type DaktariRegistryCollectionName =
+  | 'professionals'
+  | 'professionalCredentials'
+  | 'professionalRegistryAudits'
+  | 'verificationAuthorities'
+  | 'professionalUniqueRegistryKeys'
+  | 'professionalAccountLinks'
+  | 'professionalLinkTokens';
+
+export type DaktariRegistryCollectionPath =
+  | '/professionals'
+  | '/professionalCredentials'
+  | '/professionalRegistryAudits'
+  | '/verificationAuthorities'
+  | '/professionalUniqueRegistryKeys'
+  | '/professionalAccountLinks'
+  | '/professionalLinkTokens';
+
+/**
+ * Canonical input required to compute a deterministic server-side unique
+ * registration key.
+ *
+ * Security & normalization invariants:
+ * - Scoped strictly by `(verificationAuthority, professionalCategory, authorityRegistrationNumber)`.
+ * - Must NEVER include professional name, phone, email, or Firebase Auth UID.
+ * - Normalization is used for uniqueness comparison only; display/audit
+ *   registration numbers stored on professional or credential records remain untouched.
+ */
+export interface CanonicalRegistrationKeyInput {
+  verificationAuthority: string;
+  professionalCategory: StandardProfessionalCategory;
+  authorityRegistrationNumber: string;
+}
+
+export type UniqueRegistrationKeyErrorCode =
+  | 'INVALID_VERIFICATION_AUTHORITY'
+  | 'INVALID_PROFESSIONAL_CATEGORY'
+  | 'INVALID_AUTHORITY_REGISTRATION_NUMBER'
+  | 'INVALID_PROFESSIONAL_ID';
+
+export interface UniqueRegistrationKeyGenerationSuccess {
+  ok: true;
+  /** Deterministic SHA-256 Firestore document ID under /professionalUniqueRegistryKeys */
+  documentId: string;
+  /** 64-character lowercase SHA-256 hex hash of the canonical composite key */
+  keyHash: string;
+  /** Canonical composite string hashed (for internal server comparison only, never used as doc ID) */
+  canonicalCompositeKey: string;
+  /** Normalized canonical authority code */
+  verificationAuthority: string;
+  /** Canonical professional category */
+  professionalCategory: StandardProfessionalCategory;
+  /** Canonical normalized registration number (comparison-only) */
+  normalizedRegistrationNumber: string;
+  collectionName: 'professionalUniqueRegistryKeys';
+  documentPath: string;
+}
+
+export interface UniqueRegistrationKeyGenerationFailure {
+  ok: false;
+  errorCode: UniqueRegistrationKeyErrorCode;
+  message: string;
+}
+
+export type UniqueRegistrationKeyGenerationResult =
+  | UniqueRegistrationKeyGenerationSuccess
+  | UniqueRegistrationKeyGenerationFailure;
+
+export type ProfessionalUniqueRegistryKeyStatus = 'ACTIVE' | 'RELEASED';
+
+/**
+ * Canonical Firestore document model for `/professionalUniqueRegistryKeys/{keyId}`.
+ *
+ * Server-only internal uniqueness reservation record:
+ * - Document ID (`keyId`) is the deterministic SHA-256 hash (`keyHash`), never the raw registration number.
+ * - Stores ONLY internal reference fields required for uniqueness enforcement.
+ * - Must NEVER contain personal information (name, phone, WhatsApp, email, Firebase Auth UID)
+ *   or raw registration numbers.
+ */
+export interface ProfessionalUniqueRegistryKey {
+  keyId: string;
+  keyHash: string;
+  professionalId: string;
+  verificationAuthority: string;
+  professionalCategory: StandardProfessionalCategory;
+  status: ProfessionalUniqueRegistryKeyStatus;
+  createdAt: FirestoreTimestampValue;
+  updatedAt: FirestoreTimestampValue;
+  createdByAdminUid?: string | null;
+  updatedByAdminUid?: string | null;
+}
+
+/**
+ * Structured conflict payload returned when a duplicate
+ * `(verificationAuthority, professionalCategory, normalizedRegistrationNumber)`
+ * reservation already exists for a different professional.
+ */
+export interface DuplicateRegistrationConflict {
+  ok: false;
+  httpStatus: 409;
+  errorCode: 'DUPLICATE_AUTHORITY_REGISTRATION';
+  uniqueKeyId: string;
+  existingProfessionalId: string;
+  verificationAuthority: string;
+  professionalCategory: StandardProfessionalCategory;
+  message: string;
+}
+
+export type RegistryPersistenceErrorCode =
+  | 'PERSISTENCE_UNAVAILABLE'
+  | 'DUPLICATE_AUTHORITY_REGISTRATION'
+  | 'TRANSACTION_CONFLICT'
+  | 'TRANSACTION_FAILED'
+  | 'NOT_FOUND'
+  | 'INVALID_PAYLOAD';
+
+/**
+ * Canonical private credential document stored at `/professionalCredentials/{professionalId}`.
+ */
+export interface PrivateProfessionalCredentialsDocument {
+  professionalId: string;
+  currentEvidenceId: string | null;
+  evidenceStatus: VerificationEvidenceStatus;
+  evidenceEntries: ProfessionalCredentialEvidenceEntry[];
+  evidenceSummary?: string | null;
+  internalAdminNotes?: string | null;
+  updatedByAdminUid: string;
+  updatedAt: string;
+}
+
+export interface RegistryAtomicCreateInput {
+  professional: ProfessionalRegistryRecord;
+  credentials?: PrivateProfessionalCredentialsDocument | null;
+  auditEvent: ProfessionalRegistryAuditEvent;
+  uniqueRegistryKey?: ProfessionalUniqueRegistryKey | null;
+  publicProjectionSync?: RegistryPublicProjectionSyncInput | null;
+}
+
+export interface RegistryUniqueKeyTransition {
+  /** Optional previous keyId to release atomically if authority/category/registrationNumber changed */
+  releasePreviousKeyId?: string | null;
+  /** Optional new unique key reservation to create/activate atomically */
+  reserveNewKey?: ProfessionalUniqueRegistryKey | null;
+}
+
+export interface RegistryAtomicUpdateInput {
+  professional: ProfessionalRegistryRecord;
+  credentials?: PrivateProfessionalCredentialsDocument | null;
+  auditEvent: ProfessionalRegistryAuditEvent;
+  uniqueRegistryKeyTransition?: RegistryUniqueKeyTransition | null;
+  publicProjectionSync?: RegistryPublicProjectionSyncInput | null;
+  expectedPreviousUpdatedAt?: FirestoreTimestampValue | null;
+}
+
+export interface RegistryAtomicCommitSuccess {
+  ok: true;
+  committedAt: string;
+  professionalId: string;
+  auditEventId: string;
+  uniqueKeyId?: string | null;
+}
+
+export interface RegistryAtomicCommitError {
+  ok: false;
+  httpStatus: 400 | 404 | 409 | 500 | 503;
+  errorCode: RegistryPersistenceErrorCode;
+  rolledBack: true;
+  message: string;
+}
+
+export type RegistryAtomicCommitResult =
+  | RegistryAtomicCommitSuccess
+  | DuplicateRegistrationConflict
+  | RegistryAtomicCommitError;
+
+/**
+ * Server-only durable registry persistence interface contract (Phase 1C.1 Step 3.1).
+ *
+ * Defines the atomic persistence boundaries required by future Step 3.2+ Firestore Admin
+ * implementations:
+ * 1. Atomic creation of professional + optional credentials + append-only audit + unique key.
+ * 2. Deterministic duplicate registration conflict detection.
+ * 3. Transactional updates with unique-key rotation and fail-closed rollback on failure.
+ * 4. Strictly server-only execution (never invoked from browser/client code).
+ */
+export interface DurableDaktariRegistryPersistenceContract {
+  readonly mode: 'SERVER_ONLY_DURABLE_ADAPTER';
+  isReady(): boolean;
+  checkUniqueRegistrationConflict(
+    keyId: string,
+    excludeProfessionalId?: string | null
+  ): Promise<DuplicateRegistrationConflict | null>;
+  createProfessionalAtomically(
+    input: RegistryAtomicCreateInput
+  ): Promise<RegistryAtomicCommitResult>;
+  updateProfessionalAtomically(
+    input: RegistryAtomicUpdateInput
+  ): Promise<RegistryAtomicCommitResult>;
+  getProfessionalById?(
+    professionalId: string
+  ): Promise<ProfessionalRegistryRecord | null>;
+  getCredentialsByProfessionalId?(
+    professionalId: string
+  ): Promise<PrivateProfessionalCredentialsDocument | null>;
+  getUniqueRegistryKeyById?(
+    keyId: string
+  ): Promise<ProfessionalUniqueRegistryKey | null>;
+  listProfessionalsPaginated?(
+    options?: RegistryPaginationOptions
+  ): Promise<RegistryPaginatedResult<ProfessionalRegistryRecord>>;
+  listVerificationAuthoritiesPaginated?(
+    options?: RegistryPaginationOptions
+  ): Promise<RegistryPaginatedResult<VerificationAuthorityConfig>>;
+  seedVerificationAuthoritiesIfAbsent?(
+    seeds: readonly VerificationAuthorityConfig[]
+  ): Promise<AuthoritySeedingResult>;
+  getPublicDirectoryProjectionById?(
+    professionalId: string
+  ): Promise<PublicDirectoryProfessionalDocument | null>;
+  listPublicDirectoryProjectionsPaginated?(
+    options?: RegistryPaginationOptions
+  ): Promise<RegistryPaginatedResult<PublicDirectoryProfessionalDocument>>;
+  syncPublicDirectoryProjectionAtomically?(
+    professionalId: string,
+    sync: RegistryPublicProjectionSyncInput
+  ): Promise<PublicProjectionSyncResult>;
+  issueLinkCodeAtomically?(
+    input: IssueLinkCodeAtomicInput
+  ): Promise<IssueLinkCodeAtomicResult>;
+  revokeLinkCodeAtomically?(
+    input: RevokeLinkCodeAtomicInput
+  ): Promise<RevokeLinkCodeAtomicResult>;
+  redeemLinkCodeAtomically?(
+    input: RedeemLinkCodeAtomicInput
+  ): Promise<RedeemLinkCodeAtomicResult>;
+  unlinkAccountAtomically?(
+    input: UnlinkAccountAtomicInput
+  ): Promise<UnlinkAccountAtomicResult>;
+  recordLinkCodeFailedAttemptAtomically?(
+    input: RecordLinkCodeFailedAttemptAtomicInput
+  ): Promise<RecordLinkCodeFailedAttemptAtomicResult>;
+  getAccountLinkByUserId?(
+    userId: string
+  ): Promise<ProfessionalAccountLinkDocument | null>;
+  getLinkTokenById?(
+    tokenId: string
+  ): Promise<ProfessionalLinkTokenDocument | null>;
+  /** @deprecated Use getLinkTokenById(tokenId) for Step 2A selector-keyed tokens. */
+  getLinkTokenByHash?(
+    codeHash: string
+  ): Promise<ProfessionalLinkTokenDocument | null>;
+  consumeAccountLinkRateLimitAtomically?(
+    input: AccountLinkRateLimitAtomicInput
+  ): Promise<AccountLinkRateLimitAtomicResult>;
+}
+
+// ============================================================================
+// PHASE 1C.1 — STEP 3.3: COLD-START HYDRATION, READINESS & AUTHORITY SEEDING
+// ============================================================================
+
+export type DaktariRegistryReadinessState =
+  | 'INITIALIZING'
+  | 'READY'
+  | 'UNAVAILABLE'
+  | 'HYDRATION_FAILED';
+
+export interface DaktariRegistryReadinessStatus {
+  state: DaktariRegistryReadinessState;
+  ready: boolean;
+  source: 'FIRESTORE_ADMIN' | 'TEST_ADAPTER' | 'NONE';
+  hydratedProfessionalCount: number;
+  hydratedAuthorityCount: number;
+  lastHydratedAt: string | null;
+  lastTransitionAt: string;
+  reasonCode: string;
+  message: string;
+}
+
+export interface RegistryPaginationOptions {
+  pageSize?: number;
+  cursor?: unknown;
+}
+
+export interface RegistryPaginatedResult<T> {
+  items: T[];
+  nextCursor: unknown | null;
+  hasMore: boolean;
+}
+
+export type AuthoritySeedingResult =
+  | {
+      ok: true;
+      createdAuthorityIds: string[];
+      existingAuthorityIds: string[];
+      totalProcessed: number;
+    }
+  | {
+      ok: false;
+      httpStatus: 400 | 409 | 500 | 503;
+      errorCode: RegistryPersistenceErrorCode;
+      message: string;
+    };
+
+export interface DaktariRegistryHydrationResult {
+  ok: boolean;
+  state: DaktariRegistryReadinessState;
+  hydratedProfessionalCount: number;
+  hydratedAuthorityCount: number;
+  professionalPagesRead: number;
+  authorityPagesRead: number;
+  seededAuthorityIds: string[];
+  existingAuthorityIds: string[];
+  hydratedAt: string | null;
+  reasonCode: string;
+  message: string;
+  publicProjectionRebuild?: PublicProjectionRebuildSummary | null;
+}
+
+// ============================================================================
+// PHASE 1C.1 — STEP 3.4: PUBLIC/PRIVATE DATA SEPARATION & PROJECTION TYPES
+// ============================================================================
+
+export type PublicDirectoryVisibilityState = 'PUBLIC_ELIGIBLE';
+
+export interface PublicDirectoryServiceArea {
+  region: string;
+  district: string;
+  wardOrArea: string;
+  locationDescription: string;
+}
+
+/**
+ * Canonical server-managed public projection document stored in
+ * `/publicDirectoryProfessionals/{professionalId}`.
+ *
+ * Strictly allowlisted public directory fields only. Never contains:
+ * authorityRegistrationNumber, raw credentials/evidence URLs, Firebase Auth UID,
+ * verifiedByAdminUid, internal notes, private unapproved contacts, subscription
+ * payment metadata, audit details, or unique registration key hashes.
+ */
+export interface PublicDirectoryProfessionalDocument {
+  professionalId: string;
+  category: StandardProfessionalCategory;
+  publicDisplayName: string;
+  professionalTitle: string;
+  serviceArea: PublicDirectoryServiceArea;
+  livestockSpecialties: string[];
+  services: string[];
+  publicBio: string;
+  profileImage: string;
+  availability: string;
+  emergencyAvailable: boolean;
+  publicContactSharingApproved: boolean;
+  publicPhone: string | null;
+  publicWhatsapp: string | null;
+  directoryVisibility: PublicDirectoryVisibilityState;
+  verifiedBadgeEligible: true;
+  publishedByServer: true;
+  projectionVersion: 1;
+  updatedAt: string;
+}
+
+/**
+ * Safe public directory API item returned by `GET /api/daktari/professionals` and
+ * `GET /api/daktari/professionals/:professionalId`.
+ * Built exclusively from an allowlisted `PublicDirectoryProfessionalDocument`.
+ */
+export interface SafePublicDirectoryProfessional {
+  uid: string; // Strictly equals professionalId (NEVER Firebase Auth UID)
+  professionalId: string;
+  category: StandardProfessionalCategory;
+  professionalCategory: StandardProfessionalCategory;
+  professionalType: string;
+  publicDisplayName: string;
+  fullName: string;
+  professionalTitle: string;
+  serviceArea: PublicDirectoryServiceArea;
+  region: string;
+  district: string;
+  wardOrArea: string;
+  locationDescription: string;
+  livestockSpecialties: string[];
+  animalTypesServed: string[];
+  services: string[];
+  specialization: string[];
+  publicBio: string;
+  bio: string;
+  profileImage: string;
+  availability: string;
+  emergencyAvailable: boolean;
+  publicContactSharingApproved: boolean;
+  publicPhone: string | null;
+  publicWhatsapp: string | null;
+  phone: string;
+  whatsapp: string;
+  directoryVisibility: PublicDirectoryVisibilityState;
+  verifiedBadgeEligible: true;
+  verificationStatus: 'verified';
+  registryVerificationStatus: 'VERIFIED';
+  registrationStatus: 'active';
+  registryRegistrationStatus: 'ACTIVE';
+  updatedAt: string;
+}
+
+export type RegistryPublicProjectionSyncInput =
+  | {
+      action: 'UPSERT';
+      projection: PublicDirectoryProfessionalDocument;
+    }
+  | {
+      action: 'DELETE';
+      reasons?: string[];
+    };
+
+export type PublicProjectionSyncResult =
+  | {
+      ok: true;
+      professionalId: string;
+      action: 'UPSERTED' | 'DELETED' | 'NOOP';
+      committedAt: string;
+    }
+  | {
+      ok: false;
+      httpStatus: 400 | 409 | 500 | 503;
+      errorCode: RegistryPersistenceErrorCode | 'PROJECTION_SYNC_FAILED';
+      message: string;
+    };
+
+export interface PublicProjectionRebuildSummary {
+  rebuiltEligibleCount: number;
+  removedStaleCount: number;
+  failedCount: number;
+  rebuiltAt: string;
+}
+
+// ============================================================================
+// PHASE 1D — STEP 2: ACCOUNT-LINKING PERSISTENCE & ATOMIC TRANSACTION TYPES
+// ============================================================================
+
+export type ProfessionalAccountLinkStatus = 'ACTIVE' | 'UNLINKED';
+export type ProfessionalAccountLinkMethod = 'ONE_TIME_CODE';
+export type ProfessionalRegistryAccountLinkState = 'UNLINKED' | 'LINKED';
+
+export type ProfessionalLinkTokenStatus =
+  | 'ACTIVE'
+  | 'CONSUMED'
+  | 'REVOKED'
+  | 'EXPIRED'
+  | 'LOCKED';
+
+/**
+ * Authoritative 1:1 user-to-professional link document stored at
+ * `/professionalAccountLinks/{userId}` (document ID === Firebase Auth UID).
+ */
+export interface ProfessionalAccountLinkDocument {
+  userId: string;
+  professionalId: string;
+  status: ProfessionalAccountLinkStatus;
+  linkMethod: ProfessionalAccountLinkMethod;
+  linkedAt: string;
+  linkedByActorUid: string;
+  unlinkedAt: string | null;
+  unlinkedByActorUid: string | null;
+  unlinkReason: string | null;
+  updatedAt: string;
+}
+
+/**
+ * Server-only hashed one-time linking token document stored at
+ * `/professionalLinkTokens/{tokenId}` (document ID === opaque 26-char Crockford Base32 selector).
+ * `codeHash` stores the HMAC-SHA256 hex digest of ONLY the 128-bit secret component.
+ * Never stores the full code, raw secret, or server pepper.
+ */
+export interface ProfessionalLinkTokenDocument {
+  tokenId: string;
+  codeHash: string;
+  professionalId: string;
+  status: ProfessionalLinkTokenStatus;
+  issuedByAdminUid: string;
+  issuedAt: string;
+  expiresAt: string;
+  expiresAtMs: number;
+  failedAttempts: number;
+  maxAttempts: number;
+  consumedByUserId: string | null;
+  consumedAt: string | null;
+  revokedByAdminUid: string | null;
+  revokedAt: string | null;
+  revokeReason: string | null;
+}
+
+export type AccountLinkTransactionErrorCode =
+  | RegistryPersistenceErrorCode
+  | 'INVALID_OR_EXPIRED_LINK_CODE'
+  | 'PROFESSIONAL_ALREADY_LINKED'
+  | 'USER_ALREADY_LINKED'
+  | 'PROFESSIONAL_NOT_ELIGIBLE_FOR_LINKING'
+  | 'PROFESSIONAL_NOT_LINKED'
+  | 'LINK_OWNERSHIP_MISMATCH'
+  | 'TOKEN_NOT_ACTIVE';
+
+export interface AccountLinkTransactionError {
+  ok: false;
+  httpStatus: 400 | 403 | 404 | 409 | 500 | 503;
+  errorCode: AccountLinkTransactionErrorCode;
+  rolledBack: boolean;
+  message: string;
+}
+
+export interface IssueLinkCodeAtomicInput {
+  professionalId: string;
+  actorAdminUid: string;
+  tokenId: string;
+  codeHash: string;
+  issuedAt?: string;
+  expiresAt: string;
+  expiresAtMs: number;
+  maxAttempts?: number;
+  auditEventId: string;
+  reason: string;
+  nowMs?: number;
+}
+
+export type IssueLinkCodeAtomicResult =
+  | {
+      ok: true;
+      committedAt: string;
+      professionalId: string;
+      tokenId: string;
+      expiresAt: string;
+      expiresAtMs: number;
+      replacedPreviousTokenId: string | null;
+      auditEventId: string;
+    }
+  | AccountLinkTransactionError;
+
+export interface RevokeLinkCodeAtomicInput {
+  professionalId: string;
+  tokenId: string;
+  actorType: 'ADMIN' | 'SYSTEM';
+  actorAdminUid: string | null;
+  actorUid: string;
+  reason: string;
+  auditEventId: string;
+  nowMs?: number;
+}
+
+export type RevokeLinkCodeAtomicResult =
+  | {
+      ok: true;
+      committedAt: string;
+      professionalId: string;
+      tokenId: string;
+      auditEventId: string;
+    }
+  | AccountLinkTransactionError;
+
+export interface RedeemLinkCodeAtomicInput {
+  tokenId: string;
+  submittedCodeHash: string;
+  verifiedUserId: string;
+  verifiedActorUid: string;
+  auditEventId: string;
+  reason?: string;
+  nowMs?: number;
+}
+
+export type RedeemLinkCodeAtomicResult =
+  | {
+      ok: true;
+      committedAt: string;
+      professionalId: string;
+      userId: string;
+      tokenId: string;
+      linkMethod: ProfessionalAccountLinkMethod;
+      auditEventId: string;
+    }
+  | AccountLinkTransactionError;
+
+export interface RecordLinkCodeFailedAttemptAtomicInput {
+  tokenId: string;
+  actorType: 'USER' | 'SYSTEM';
+  actorUid: string;
+  auditEventId: string;
+  reason?: string;
+  nowMs?: number;
+}
+
+export type RecordLinkCodeFailedAttemptAtomicResult =
+  | {
+      ok: true;
+      recorded: boolean;
+      locked: boolean;
+      failedAttempts: number | null;
+      maxAttempts: number | null;
+      tokenId: string | null;
+      auditEventId: string | null;
+    }
+  | AccountLinkTransactionError;
+
+export interface UnlinkAccountAtomicInput {
+  professionalId: string;
+  expectedUserId: string;
+  actorType: 'USER' | 'ADMIN';
+  actorUid: string;
+  actorAdminUid: string | null;
+  reason: string;
+  auditEventId: string;
+  nowMs?: number;
+}
+
+export type UnlinkAccountAtomicResult =
+  | {
+      ok: true;
+      committedAt: string;
+      professionalId: string;
+      unlinkedUserId: string;
+      revokedTokenId: string | null;
+      auditEventId: string;
+    }
+  | AccountLinkTransactionError;
+
+// ============================================================================
+// PHASE 1D — STEP 3: HTTP ENDPOINTS, SELF-VIEW & DISTRIBUTED RATE LIMITING
+// ============================================================================
+
+export type AdminUnlinkReasonCode =
+  | 'COMPROMISED_ACCOUNT'
+  | 'LOST_ACCOUNT_ACCESS'
+  | 'WRONG_ACCOUNT_LINKED'
+  | 'USER_ACCOUNT_DELETED'
+  | 'USER_ACCOUNT_DISABLED'
+  | 'OTHER_APPROVED_REASON';
+
+export type AccountLinkRateLimitScope =
+  | 'REDEEM_UID'
+  | 'REDEEM_IP'
+  | 'ADMIN_ISSUE_CODE'
+  | 'ADMIN_REVOKE_CODE'
+  | 'ADMIN_UNLINK_ACCOUNT'
+  | 'SELF_UNLINK_UID';
+
+export interface AccountLinkRateLimitDocument {
+  bucketKey: string;
+  scope: AccountLinkRateLimitScope;
+  windowId: number;
+  windowStartMs: number;
+  windowEndsAtMs: number;
+  count: number;
+  limit: number;
+  updatedAt: string;
+  expiresAtMs: number;
+}
+
+export interface AccountLinkRateLimitAtomicInput {
+  bucketKey: string;
+  scope: AccountLinkRateLimitScope;
+  windowId: number;
+  windowStartMs: number;
+  windowEndsAtMs: number;
+  limit: number;
+  nowMs: number;
+}
+
+export type AccountLinkRateLimitAtomicResult =
+  | {
+      ok: true;
+      allowed: boolean;
+      scope: AccountLinkRateLimitScope;
+      currentCount: number;
+      limit: number;
+      remaining: number;
+      retryAfterSeconds: number;
+      windowEndsAtMs: number;
+    }
+  | {
+      ok: false;
+      httpStatus: 400 | 500 | 503;
+      errorCode: 'RATE_LIMIT_UNAVAILABLE' | 'INVALID_PAYLOAD';
+      message: string;
+    };
+
+/**
+ * Strictly allowlisted self-view returned by `GET /api/daktari/me/professional`.
+ * Never exposes authorityRegistrationNumber, private credentials/evidence,
+ * admin verification notes, verifiedByAdminUid, raw tokens, codeHash,
+ * activeLinkTokenId, activeLinkTokenHash, unique key hashes, or other users' data.
+ */
+export interface SafeSelfLinkedProfessionalView {
+  professionalId: string;
+  fullName: string;
+  professionalTitle: string;
+  professionalCategory: StandardProfessionalCategory;
+  region: string;
+  district: string;
+  wardOrArea: string;
+  locationDescription: string;
+  animalTypesServed: string[];
+  specialization: string[];
+  emergencyAvailable: boolean;
+  availability: string;
+  phone: string;
+  whatsapp: string;
+  publicContactSharingApproved: boolean;
+  bio: string;
+  profileImage: string;
+  verificationStatus: RegistryVerificationStatus;
+  registrationStatus: RegistryRegistrationStatus;
+  verificationAuthority: string | null;
+  verificationExpiryDate: FirestoreTimestampValue | null;
+  verificationEvidenceStatus: VerificationEvidenceStatus;
+  platformSubscriptionStatus: PlatformSubscriptionStatus;
+  platformSubscriptionExpiresAt: FirestoreTimestampValue | null;
+  accountLinkStatus: 'LINKED';
+  accountLinkedAt: FirestoreTimestampValue | null;
+  accountLinkMethod: ProfessionalAccountLinkMethod | null;
+  updatedAt: FirestoreTimestampValue;
+}
+
+
+
+
+
 

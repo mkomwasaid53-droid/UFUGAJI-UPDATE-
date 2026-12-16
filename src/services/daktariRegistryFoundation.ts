@@ -126,8 +126,55 @@ export const REGISTRY_AUDIT_EVENT_TYPES: readonly ProfessionalRegistryAuditEvent
   'REGISTRATION_ACTIVATED',
   'REGISTRATION_DEACTIVATED',
   'VERIFICATION_EXPIRED',
-  'PROFESSIONAL_ARCHIVED'
+  'PROFESSIONAL_ARCHIVED',
+  'ACCOUNT_LINK_CODE_ISSUED',
+  'ACCOUNT_LINK_CODE_REVOKED',
+  'ACCOUNT_LINK_FAILED_ATTEMPT',
+  'ACCOUNT_LINKED',
+  'ACCOUNT_UNLINKED_BY_USER',
+  'ACCOUNT_UNLINKED_BY_ADMIN'
 ] as const;
+
+export const ADMIN_ONLY_REGISTRY_AUDIT_EVENT_TYPES: ReadonlySet<ProfessionalRegistryAuditEventType> =
+  new Set<ProfessionalRegistryAuditEventType>([
+    'PROFESSIONAL_CREATED',
+    'PROFESSIONAL_UPDATED',
+    'EVIDENCE_REGISTERED',
+    'EVIDENCE_ACCEPTED',
+    'EVIDENCE_REJECTED',
+    'EVIDENCE_RETURNED_FOR_CORRECTION',
+    'VERIFICATION_RESET',
+    'VERIFICATION_GRANTED',
+    'VERIFICATION_REJECTED',
+    'VERIFICATION_CORRECTED',
+    'VERIFICATION_SUSPENDED',
+    'VERIFICATION_REINSTATED',
+    'REGISTRATION_ACTIVATED',
+    'REGISTRATION_DEACTIVATED',
+    'VERIFICATION_EXPIRED',
+    'PROFESSIONAL_ARCHIVED',
+    'ACCOUNT_LINK_CODE_ISSUED',
+    'ACCOUNT_UNLINKED_BY_ADMIN'
+  ]);
+
+export const USER_INITIATED_REGISTRY_AUDIT_EVENT_TYPES: ReadonlySet<ProfessionalRegistryAuditEventType> =
+  new Set<ProfessionalRegistryAuditEventType>([
+    'ACCOUNT_LINKED',
+    'ACCOUNT_UNLINKED_BY_USER',
+    'ACCOUNT_LINK_FAILED_ATTEMPT'
+  ]);
+
+export const SYSTEM_ELIGIBLE_REGISTRY_AUDIT_EVENT_TYPES: ReadonlySet<ProfessionalRegistryAuditEventType> =
+  new Set<ProfessionalRegistryAuditEventType>([
+    'ACCOUNT_LINK_CODE_REVOKED',
+    'ACCOUNT_LINK_FAILED_ATTEMPT'
+  ]);
+
+export const APPROVED_SYSTEM_AUDIT_ACTOR_UIDS: ReadonlySet<string> = new Set<string>([
+  'SYSTEM_ACCOUNT_LINK_PROTECTION',
+  'SYSTEM_REGISTRY_GOVERNANCE',
+  'SYSTEM_TOKEN_EXPIRY'
+]);
 
 // ============================================================================
 // 2. PROFESSIONAL CATEGORY HELPERS
@@ -894,6 +941,9 @@ export function mapLegacyRecordToRegistryRecord(
         : typeof raw.phone === 'string'
         ? raw.phone.trim()
         : '',
+    ...(typeof raw.publicContactSharingApproved === 'boolean'
+      ? { publicContactSharingApproved: raw.publicContactSharingApproved }
+      : {}),
     bio: typeof raw.bio === 'string' ? raw.bio.trim() : '',
     profileImage:
       typeof raw.profileImage === 'string'
@@ -925,6 +975,30 @@ export function mapLegacyRecordToRegistryRecord(
     isRestricted: Boolean(raw.isRestricted === true),
     authorityStatus:
       typeof raw.authorityStatus === 'string' ? (raw.authorityStatus as any) : undefined,
+    accountLinkStatus:
+      !isDemo && resolvedUserId && raw.accountLinkStatus === 'LINKED' ? 'LINKED' : 'UNLINKED',
+    accountLinkedAt:
+      !isDemo && resolvedUserId && raw.accountLinkStatus === 'LINKED'
+        ? (raw.accountLinkedAt ?? null)
+        : null,
+    accountUnlinkedAt: !isDemo && raw.accountUnlinkedAt ? raw.accountUnlinkedAt : null,
+    accountLinkMethod:
+      !isDemo &&
+      resolvedUserId &&
+      raw.accountLinkStatus === 'LINKED' &&
+      raw.accountLinkMethod === 'ONE_TIME_CODE'
+        ? 'ONE_TIME_CODE'
+        : null,
+    accountLinkedByActorUid:
+      !isDemo &&
+      resolvedUserId &&
+      raw.accountLinkStatus === 'LINKED' &&
+      typeof raw.accountLinkedByActorUid === 'string' &&
+      raw.accountLinkedByActorUid.trim()
+        ? raw.accountLinkedByActorUid.trim()
+        : null,
+    activeLinkTokenId: null,
+    activeLinkTokenHash: null,
     createdAt: raw.createdAt || nowIso,
     updatedAt: raw.updatedAt || nowIso
   };
@@ -1362,6 +1436,13 @@ const FORBIDDEN_AUDIT_KEY_PATTERNS = [
   /password/i,
   /token/i,
   /secret/i,
+  /pepper/i,
+  /bearer/i,
+  /codehash/i,
+  /rawcode/i,
+  /linkcode/i,
+  /linkingcode/i,
+  /plaintextcode/i,
   /privatekey/i,
   /credential/i,
   /evidencefile/i,
@@ -1394,7 +1475,7 @@ export function isForbiddenAuditFieldKey(fieldKey: string): boolean {
 
 /**
  * Sanitizes a map of previous/new audit values so that forbidden sensitive keys
- * (such as private evidence files, passwords, access tokens, or national IDs)
+ * (such as private evidence files, passwords, access tokens, raw codes, or national IDs)
  * and unsafe nested objects are stripped.
  */
 export function sanitizeAuditValueMap(
@@ -1435,9 +1516,21 @@ export interface AuditValidationResult {
   errors: string[];
 }
 
+const VALID_AUDIT_ACTOR_UID_REGEX = /^[a-zA-Z0-9_-]{3,128}$/;
+
 /**
  * Validates that a `ProfessionalRegistryAuditEvent` conforms to the V2.1 append-only
  * audit data contract and does not contain forbidden private/sensitive fields.
+ *
+ * Event-specific actor validation (Phase 1D Step 2):
+ * - All Phase 1C.1 admin events, `ACCOUNT_LINK_CODE_ISSUED`, and `ACCOUNT_UNLINKED_BY_ADMIN`
+ *   strictly require a valid `actorAdminUid` (and if `actorType` is set, it must be `'ADMIN'`).
+ * - `ACCOUNT_LINK_CODE_REVOKED` allows `'ADMIN'` (with valid `actorAdminUid`) OR `'SYSTEM'`
+ *   (with an explicitly approved system actor UID).
+ * - `ACCOUNT_LINKED` and `ACCOUNT_UNLINKED_BY_USER` strictly require `actorType === 'USER'`
+ *   and a valid `actorUid` (with `actorAdminUid === null`).
+ * - `ACCOUNT_LINK_FAILED_ATTEMPT` requires either `actorType === 'USER'` (valid `actorUid`)
+ *   or `actorType === 'SYSTEM'` (approved system actor UID).
  */
 export function validateRegistryAuditEvent(
   event: Partial<ProfessionalRegistryAuditEvent> | null | undefined
@@ -1456,12 +1549,130 @@ export function validateRegistryAuditEvent(
     errors.push('professionalId is required.');
   }
 
-  if (typeof event.actorAdminUid !== 'string' || !event.actorAdminUid.trim()) {
-    errors.push('actorAdminUid is required.');
+  const hasValidEventType = isValidRegistryAuditEventType(event.eventType);
+  if (!hasValidEventType) {
+    errors.push(`Invalid audit eventType: ${String(event.eventType)}`);
   }
 
-  if (!isValidRegistryAuditEventType(event.eventType)) {
-    errors.push(`Invalid audit eventType: ${String(event.eventType)}`);
+  const eventType = hasValidEventType ? event.eventType! : null;
+  const rawActorType = event.actorType;
+  const effectiveActorType = rawActorType ?? 'ADMIN';
+  const hasValidAdminUid =
+    typeof event.actorAdminUid === 'string' &&
+    VALID_AUDIT_ACTOR_UID_REGEX.test(event.actorAdminUid.trim());
+  const hasValidActorUid =
+    typeof event.actorUid === 'string' &&
+    VALID_AUDIT_ACTOR_UID_REGEX.test(event.actorUid.trim());
+
+  if (
+    rawActorType !== undefined &&
+    rawActorType !== 'ADMIN' &&
+    rawActorType !== 'USER' &&
+    rawActorType !== 'SYSTEM'
+  ) {
+    errors.push(`Invalid actorType: ${String(rawActorType)}`);
+  } else if (eventType) {
+    if (ADMIN_ONLY_REGISTRY_AUDIT_EVENT_TYPES.has(eventType)) {
+      if (effectiveActorType !== 'ADMIN') {
+        errors.push(`Audit event ${eventType} strictly requires actorType ADMIN.`);
+      }
+      if (!hasValidAdminUid) {
+        errors.push(`actorAdminUid is required for admin audit event ${eventType}.`);
+      }
+      if (
+        event.actorUid !== undefined &&
+        event.actorUid !== null &&
+        event.actorUid !== event.actorAdminUid
+      ) {
+        errors.push(`actorUid must match actorAdminUid for admin audit event ${eventType}.`);
+      }
+    } else if (eventType === 'ACCOUNT_LINK_CODE_REVOKED') {
+      if (effectiveActorType === 'ADMIN') {
+        if (!hasValidAdminUid) {
+          errors.push('actorAdminUid is required for ADMIN ACCOUNT_LINK_CODE_REVOKED event.');
+        }
+      } else if (effectiveActorType === 'SYSTEM') {
+        if (
+          typeof event.actorUid !== 'string' ||
+          !APPROVED_SYSTEM_AUDIT_ACTOR_UIDS.has(event.actorUid.trim())
+        ) {
+          errors.push('SYSTEM audit event requires an explicitly approved system actorUid.');
+        }
+        if (event.actorAdminUid !== null && event.actorAdminUid !== undefined) {
+          errors.push('SYSTEM audit event must not set actorAdminUid.');
+        }
+      } else {
+        errors.push('ACCOUNT_LINK_CODE_REVOKED requires actorType ADMIN or SYSTEM.');
+      }
+    } else if (
+      eventType === 'ACCOUNT_LINKED' ||
+      eventType === 'ACCOUNT_UNLINKED_BY_USER'
+    ) {
+      if (rawActorType !== 'USER') {
+        errors.push(`${eventType} strictly requires actorType USER.`);
+      }
+      if (!hasValidActorUid) {
+        errors.push(`${eventType} strictly requires a valid actorUid.`);
+      }
+      if (event.actorAdminUid !== null && event.actorAdminUid !== undefined) {
+        errors.push(`${eventType} must have actorAdminUid = null.`);
+      }
+    } else if (eventType === 'ACCOUNT_LINK_FAILED_ATTEMPT') {
+      if (rawActorType === 'USER') {
+        if (!hasValidActorUid) {
+          errors.push('USER ACCOUNT_LINK_FAILED_ATTEMPT requires a valid actorUid.');
+        }
+        if (event.actorAdminUid !== null && event.actorAdminUid !== undefined) {
+          errors.push('USER ACCOUNT_LINK_FAILED_ATTEMPT must have actorAdminUid = null.');
+        }
+      } else if (rawActorType === 'SYSTEM') {
+        if (
+          typeof event.actorUid !== 'string' ||
+          !APPROVED_SYSTEM_AUDIT_ACTOR_UIDS.has(event.actorUid.trim())
+        ) {
+          errors.push('SYSTEM ACCOUNT_LINK_FAILED_ATTEMPT requires an approved system actorUid.');
+        }
+        if (event.actorAdminUid !== null && event.actorAdminUid !== undefined) {
+          errors.push('SYSTEM ACCOUNT_LINK_FAILED_ATTEMPT must have actorAdminUid = null.');
+        }
+      } else {
+        errors.push('ACCOUNT_LINK_FAILED_ATTEMPT requires actorType USER or SYSTEM.');
+      }
+    }
+  } else {
+    // Unknown event type fallback: preserve strict actorAdminUid check
+    if (!hasValidAdminUid) {
+      errors.push('actorAdminUid is required.');
+    }
+  }
+
+  // Reject any forbidden secret keys placed anywhere at top level of the audit object
+  const rawEventKeys = Object.keys(event as Record<string, unknown>);
+  for (const key of rawEventKeys) {
+    if (
+      key === 'rawCode' ||
+      key === 'rawSecret' ||
+      key === 'normalizedSecret' ||
+      key === 'canonicalSecret' ||
+      key === 'secret' ||
+      key === 'codeHash' ||
+      key === 'tokenHash' ||
+      key === 'linkingCode' ||
+      key === 'plaintextCode' ||
+      key === 'pepper' ||
+      key === 'bearerToken' ||
+      key === 'idToken'
+    ) {
+      errors.push(`Forbidden secret field "${key}" is never permitted on audit events.`);
+    }
+  }
+
+  if (
+    event.tokenId !== undefined &&
+    event.tokenId !== null &&
+    (typeof event.tokenId !== 'string' || !VALID_AUDIT_ACTOR_UID_REGEX.test(event.tokenId.trim()))
+  ) {
+    errors.push('tokenId must be a valid non-secret identifier when provided.');
   }
 
   if (parseFirestoreTimestampToMs(event.timestamp) === null) {

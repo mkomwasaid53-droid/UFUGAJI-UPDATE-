@@ -16,18 +16,21 @@
  */
 
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
-import {
-  initializeApp as initFirebaseAdminApp,
-  getApps as getFirebaseAdminApps,
-  getApp as getFirebaseAdminApp
-} from 'firebase-admin/app';
 import {
   getAuth as getFirebaseAdminAuth,
   type Auth as FirebaseAdminAuth,
   type DecodedIdToken
 } from 'firebase-admin/auth';
+import {
+  getOrInitDaktariFirebaseAdminApp,
+  initDaktariFirebaseAdminFirestore,
+  resolveConfiguredFirebaseProjectId
+} from './daktariFirebaseAdmin';
+import { platformAdminGovernanceService } from './platformAdminGovernanceService';
+import type {
+  PlatformAdminAuthSource,
+  PlatformAdminLevel
+} from '../types/adminGovernance';
 import {
   CANONICAL_DEMO_CLASSIFICATION_FIELD,
   CREDENTIAL_EVIDENCE_TYPES,
@@ -54,6 +57,9 @@ import {
   validateRegistryAuditEvent
 } from './daktariRegistryFoundation';
 import type {
+  DaktariRegistryReadinessState,
+  DaktariRegistryReadinessStatus,
+  DurableDaktariRegistryPersistenceContract,
   FirestoreTimestampValue,
   LegacyRecordClassification,
   ProfessionalCredentialEvidenceEntry,
@@ -63,26 +69,72 @@ import type {
   ProfessionalRegistryAuditEvent,
   ProfessionalRegistryAuditEventType,
   ProfessionalRegistryRecord,
+  ProfessionalUniqueRegistryKey,
+  PublicDirectoryProfessionalDocument,
+  PublicProjectionRebuildSummary,
   RegistryRegistrationStatus,
+  RegistryUniqueKeyTransition,
   RegistryVerificationStatus,
   SafeAuditValue,
+  SafePublicDirectoryProfessional,
   StandardProfessionalCategory,
+  VerificationAuthorityConfig,
   VerificationEvidenceStatus
 } from '../types/daktari';
+
+import {
+  DAKTARI_PROFESSIONALS_COLLECTION,
+  DAKTARI_PRIVATE_CREDENTIALS_COLLECTION,
+  DAKTARI_REGISTRY_AUDITS_COLLECTION,
+  DAKTARI_VERIFICATION_AUTHORITIES_COLLECTION,
+  DAKTARI_UNIQUE_REGISTRY_KEYS_COLLECTION,
+  DAKTARI_PUBLIC_DIRECTORY_COLLECTION,
+  DAKTARI_PUBLIC_DIRECTORY_COLLECTION_PATH,
+  DAKTARI_ACCOUNT_LINKS_COLLECTION,
+  DAKTARI_LINK_TOKENS_COLLECTION,
+  DAKTARI_ACCOUNT_LINK_RATE_LIMITS_COLLECTION,
+  DAKTARI_ACCOUNT_LINK_RATE_LIMITS_COLLECTION_PATH,
+  DAKTARI_REGISTRY_COLLECTIONS,
+  DAKTARI_REGISTRY_COLLECTION_PATHS,
+  buildAccountLinkRateLimitDocumentPath,
+  buildProfessionalAccountLinkDocumentPath,
+  buildProfessionalLinkTokenDocumentPath,
+  buildProfessionalUniqueRegistryKeyRecord,
+  buildPublicDirectoryProfessionalDocumentPath,
+  generateProfessionalUniqueRegistryKey
+} from './daktariRegistryPersistenceFoundation';
+import {
+  buildAuthoritativePublicDirectoryProjection,
+  buildProjectionSyncInput,
+  projectToPublicDirectoryApiResponse
+} from './daktariPublicProjectionService';
 
 export {
   CANONICAL_DEMO_CLASSIFICATION_FIELD,
   CREDENTIAL_EVIDENCE_TYPES,
-  SUPPORTED_DEMO_LEGACY_ALIASES
+  SUPPORTED_DEMO_LEGACY_ALIASES,
+  DAKTARI_PROFESSIONALS_COLLECTION,
+  DAKTARI_PRIVATE_CREDENTIALS_COLLECTION,
+  DAKTARI_REGISTRY_AUDITS_COLLECTION,
+  DAKTARI_VERIFICATION_AUTHORITIES_COLLECTION,
+  DAKTARI_UNIQUE_REGISTRY_KEYS_COLLECTION,
+  DAKTARI_PUBLIC_DIRECTORY_COLLECTION,
+  DAKTARI_PUBLIC_DIRECTORY_COLLECTION_PATH,
+  DAKTARI_ACCOUNT_LINKS_COLLECTION,
+  DAKTARI_LINK_TOKENS_COLLECTION,
+  DAKTARI_ACCOUNT_LINK_RATE_LIMITS_COLLECTION,
+  DAKTARI_ACCOUNT_LINK_RATE_LIMITS_COLLECTION_PATH,
+  DAKTARI_REGISTRY_COLLECTIONS,
+  DAKTARI_REGISTRY_COLLECTION_PATHS,
+  buildAccountLinkRateLimitDocumentPath,
+  buildProfessionalAccountLinkDocumentPath,
+  buildProfessionalLinkTokenDocumentPath,
+  buildPublicDirectoryProfessionalDocumentPath
 };
 
 // ============================================================================
-// 1. COLLECTION NAMES & CONSTANTS
+// 1. COLLECTION NAMES & CONSTANTS (CENTRALIZED IN daktariRegistryPersistenceFoundation.ts)
 // ============================================================================
-
-export const DAKTARI_PROFESSIONALS_COLLECTION = 'professionals';
-export const DAKTARI_PRIVATE_CREDENTIALS_COLLECTION = 'professionalCredentials';
-export const DAKTARI_REGISTRY_AUDITS_COLLECTION = 'professionalRegistryAudits';
 
 /**
  * Single authoritative bootstrap administrator email configured across the project
@@ -117,22 +169,42 @@ export const ALLOWED_PROFESSIONAL_PATCH_FIELDS: readonly string[] = [
   'availability',
   'phone',
   'whatsapp',
+  'publicContactSharingApproved',
   'bio',
   'profileImage',
-  'userId',
   'verificationAuthority',
   'authorityRegistrationNumber',
   'verificationExpiryDate'
 ] as const;
 
 /**
- * Immutable or governance-controlled fields that must NEVER be mass-assigned
- * during profile creation or PATCH updates.
+ * Immutable, governance-controlled, or account-linking lifecycle fields that must NEVER
+ * be mass-assigned during profile creation or PATCH updates.
+ * Account ownership linking/unlinking is exclusively controlled by dedicated atomic
+ * server transactions (`redeemLinkCodeAtomically` / `unlinkAccountAtomically`).
  */
 export const FORBIDDEN_MASS_ASSIGNMENT_FIELDS: readonly string[] = [
   'professionalId',
   'uid',
   'id',
+  'userId',
+  'accountLinkStatus',
+  'accountLinkedAt',
+  'accountUnlinkedAt',
+  'accountLinkMethod',
+  'accountLinkedByActorUid',
+  'activeLinkTokenId',
+  'activeLinkTokenHash',
+  'tokenId',
+  'codeHash',
+  'tokenHash',
+  'rawCode',
+  'rawSecret',
+  'linkingCode',
+  'normalizedCode',
+  'normalizedSecret',
+  'canonicalSecret',
+  'secret',
   'verificationStatus',
   'registrationStatus',
   'registryVerificationStatus',
@@ -341,6 +413,9 @@ export interface DaktariAdminAuthResult {
   error?: string;
   actorAdminUid?: string;
   actorEmail?: string | null;
+  adminLevel?: PlatformAdminLevel;
+  isSuperAdmin?: boolean;
+  authSource?: PlatformAdminAuthSource;
 }
 
 export interface TrustedUserAccountRecord {
@@ -365,32 +440,51 @@ let testOnlyIdTokenVerifierOverride:
   | null = null;
 let bootstrapAdminEmailConfigOverride: string | undefined = undefined;
 
+export interface AuthenticatedFirebaseAuthUserRecord {
+  uid: string;
+  email?: string | null;
+  emailVerified?: boolean;
+  disabled?: boolean;
+}
+
+export interface AuthenticatedUserFirestoreProfileDoc {
+  uid?: string;
+  email?: string | null;
+  role?: string | null;
+  disabled?: boolean;
+  isSuspended?: boolean;
+}
+
+export interface DaktariAuthenticatedUserResult {
+  authenticated: boolean;
+  statusCode: 200 | 401 | 403 | 429 | 503;
+  code: string;
+  error?: string;
+  uid?: string;
+  email?: string | null;
+  emailVerified?: boolean;
+  role?: string;
+  authTimeSeconds?: number | null;
+}
+
+let authenticatedUserAuthLookupOverride:
+  | ((uid: string) => Promise<AuthenticatedFirebaseAuthUserRecord | null>)
+  | null = null;
+let authenticatedUserFirestoreReaderOverride:
+  | ((uid: string) => Promise<AuthenticatedUserFirestoreProfileDoc | null>)
+  | null = null;
+
 const TEST_ONLY_JWT_HMAC_SECRET =
   'ufugaji_daktari_phase1b_isolated_test_hmac_secret_2026_do_not_use_in_prod';
 
 function getConfiguredFirebaseProjectId(): string | undefined {
-  if (process.env.FIREBASE_PROJECT_ID) return process.env.FIREBASE_PROJECT_ID;
-  if (process.env.GCLOUD_PROJECT) return process.env.GCLOUD_PROJECT;
-  try {
-    const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      if (parsed && typeof parsed.projectId === 'string' && parsed.projectId.trim()) {
-        return parsed.projectId.trim();
-      }
-    }
-  } catch {}
-  return undefined;
+  return resolveConfiguredFirebaseProjectId() ?? undefined;
 }
 
 export function initDaktariFirebaseAdminAuth(): FirebaseAdminAuth | null {
   if (firebaseAdminAuthInstance) return firebaseAdminAuthInstance;
   try {
-    const projectId = getConfiguredFirebaseProjectId();
-    const adminApp =
-      getFirebaseAdminApps().length > 0
-        ? getFirebaseAdminApp()
-        : initFirebaseAdminApp(projectId ? { projectId } : undefined);
+    const { app: adminApp } = getOrInitDaktariFirebaseAdminApp();
     firebaseAdminAuthInstance = getFirebaseAdminAuth(adminApp);
     return firebaseAdminAuthInstance;
   } catch {
@@ -424,6 +518,18 @@ export function setTestOnlyIdTokenVerifier(
   verifier: ((token: string) => Promise<Record<string, any>>) | null
 ): void {
   testOnlyIdTokenVerifierOverride = verifier;
+}
+
+export function setAuthenticatedUserAuthLookupForTesting(
+  lookup: ((uid: string) => Promise<AuthenticatedFirebaseAuthUserRecord | null>) | null
+): void {
+  authenticatedUserAuthLookupOverride = lookup;
+}
+
+export function setAuthenticatedUserFirestoreReaderForTesting(
+  reader: ((uid: string) => Promise<AuthenticatedUserFirestoreProfileDoc | null>) | null
+): void {
+  authenticatedUserFirestoreReaderOverride = reader;
 }
 
 export function setBootstrapAdminEmailConfigOverride(emailConfig: string | undefined): void {
@@ -951,28 +1057,106 @@ export async function verifyDaktariAdminRequest(input: {
     typeof verifiedClaims.role === 'string' ? verifiedClaims.role.trim().toLowerCase() : null;
   const hasVerifiedAdminClaim = verifiedClaims.admin === true || tokenRole === 'admin';
 
-  // 6. Check server-side trusted user store if the UID is registered there
+  // 6. Check disabled/suspended status on trusted server user record first
   const serverUserRecord = trustedServerUsers.get(resolvedUid);
-  if (serverUserRecord) {
-    if (serverUserRecord.disabled || serverUserRecord.isSuspended) {
+  if (serverUserRecord && (serverUserRecord.disabled || serverUserRecord.isSuspended)) {
+    recordFailedAuthAttempt(clientKey, nowMs);
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      actorAdminUid: resolvedUid,
+      outcome: 'DENIED_403',
+      reasonCode: 'ACCOUNT_DISABLED',
+      safeSummary: `Disabled/suspended user account ${resolvedUid} denied admin access.`
+    });
+    return {
+      authorized: false,
+      statusCode: 403,
+      code: 'FORBIDDEN',
+      error: 'Ruhusa imekataliwa: Akaunti imezuiwa.'
+    };
+  }
+
+  // 7. Authoritative multi-Admin lookup in server-only `/platformAdminGrants/{uid}`
+  //    - Supports multiple distinct Firebase Auth UIDs without mutating `/users/{uid}.role` (farmer stays farmer).
+  //    - Revoked grants take effect immediately on the next server check (even if stale claims exist).
+  let grantLookup: { available: boolean; grant: any };
+  try {
+    grantLookup = await platformAdminGovernanceService.getGrantByUidForAuthorization(resolvedUid);
+  } catch {
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      actorAdminUid: resolvedUid,
+      outcome: 'DENIED_403',
+      reasonCode: 'ADMIN_GRANT_REGISTRY_UNAVAILABLE',
+      safeSummary: 'Server-only /platformAdminGrants lookup unavailable; failing closed.'
+    });
+    return {
+      authorized: false,
+      statusCode: 503,
+      code: 'AUTH_SERVICE_UNAVAILABLE',
+      error: 'Huduma ya uthibitisho wa mamlaka ya wasimamizi haipatikani kwa sasa (Fail-Closed).'
+    };
+  }
+
+  if (grantLookup.available && grantLookup.grant) {
+    if (grantLookup.grant.status === 'REVOKED') {
       recordFailedAuthAttempt(clientKey, nowMs);
       logDaktariSecurityEvent({
         requestId: reqId,
         action,
         actorAdminUid: resolvedUid,
         outcome: 'DENIED_403',
-        reasonCode: 'ACCOUNT_DISABLED',
-        safeSummary: `Disabled/suspended user account ${resolvedUid} denied admin access.`
+        reasonCode: 'ADMIN_GRANT_REVOKED',
+        safeSummary: `Revoked administrator ${resolvedUid} denied access immediately.`
       });
       return {
         authorized: false,
         statusCode: 403,
-        code: 'FORBIDDEN',
-        error: 'Ruhusa imekataliwa: Akaunti imezuiwa.'
+        code: 'ADMIN_GRANT_REVOKED',
+        error: 'Ruhusa imekataliwa: Mamlaka yako ya msimamizi yameondolewa.'
       };
     }
 
-    // If server user record exists and role is farmer, pro, vet, or seller -> strictly 403
+    if (grantLookup.grant.status === 'ACTIVE') {
+      const grantedLevel: PlatformAdminLevel =
+        grantLookup.grant.adminLevel === 'SUPER_ADMIN' ? 'SUPER_ADMIN' : 'ADMIN';
+      logDaktariSecurityEvent({
+        requestId: reqId,
+        action,
+        actorAdminUid: resolvedUid,
+        outcome: 'ALLOWED',
+        reasonCode: 'PLATFORM_ADMIN_GRANT_VERIFIED',
+        safeSummary: `Verified ${grantedLevel} (${resolvedUid}) authorized via /platformAdminGrants.`
+      });
+      return {
+        authorized: true,
+        statusCode: 200,
+        code: 'AUTHORIZED',
+        actorAdminUid: resolvedUid,
+        actorEmail: tokenEmail ?? grantLookup.grant.email ?? null,
+        adminLevel: grantedLevel,
+        isSuperAdmin: grantedLevel === 'SUPER_ADMIN',
+        authSource: 'PLATFORM_ADMIN_GRANT'
+      };
+    }
+  }
+
+  // 8. Primary Bootstrap SUPER_ADMIN & Verified Firebase Custom Claims (when no grant doc overrides)
+  const bootstrapConfig = resolveBootstrapAdminConfig();
+  const isVerifiedBootstrapAdmin =
+    bootstrapConfig.emailBootstrapEnabled &&
+    !bootstrapConfig.conflictDetected &&
+    bootstrapConfig.authoritativeEmail !== null &&
+    tokenEmail === bootstrapConfig.authoritativeEmail &&
+    emailVerified === true;
+
+  let resolvedAdminLevel: PlatformAdminLevel | null = null;
+  let resolvedAuthSource: PlatformAdminAuthSource | null = null;
+
+  if (serverUserRecord) {
+    // Explicit trusted server user override (isolated server tests): never elevates farmer/pro/vet/seller
     if (serverUserRecord.role !== 'admin') {
       recordFailedAuthAttempt(clientKey, nowMs);
       logDaktariSecurityEvent({
@@ -990,10 +1174,11 @@ export async function verifyDaktariAdminRequest(input: {
         error: 'Ruhusa imekataliwa: Mamlaka ya Msimamizi (Admin) yanahitajika.'
       };
     }
+    resolvedAdminLevel = isVerifiedBootstrapAdmin ? 'SUPER_ADMIN' : 'ADMIN';
+    resolvedAuthSource = isVerifiedBootstrapAdmin ? 'BOOTSTRAP_PRIMARY' : 'TRUSTED_TEST_OVERRIDE';
   } else {
-    // Not in serverUserRecord override: check verified token role & claims
     if (tokenRole && tokenRole !== 'admin') {
-      // Explicitly reject 'farmer', 'pro', 'vet', 'seller', etc.
+      // Explicitly reject 'farmer', 'pro', 'vet', 'seller', etc. without an active /platformAdminGrants record
       recordFailedAuthAttempt(clientKey, nowMs);
       logDaktariSecurityEvent({
         requestId: reqId,
@@ -1011,15 +1196,13 @@ export async function verifyDaktariAdminRequest(input: {
       };
     }
 
-    const bootstrapConfig = resolveBootstrapAdminConfig();
-    const isVerifiedBootstrapAdmin =
-      bootstrapConfig.emailBootstrapEnabled &&
-      !bootstrapConfig.conflictDetected &&
-      bootstrapConfig.authoritativeEmail !== null &&
-      tokenEmail === bootstrapConfig.authoritativeEmail &&
-      emailVerified === true;
-
-    if (!hasVerifiedAdminClaim && !isVerifiedBootstrapAdmin) {
+    if (isVerifiedBootstrapAdmin) {
+      resolvedAdminLevel = 'SUPER_ADMIN';
+      resolvedAuthSource = 'BOOTSTRAP_PRIMARY';
+    } else if (hasVerifiedAdminClaim) {
+      resolvedAdminLevel = verifiedClaims.superAdmin === true ? 'SUPER_ADMIN' : 'ADMIN';
+      resolvedAuthSource = 'VERIFIED_CUSTOM_CLAIM';
+    } else {
       recordFailedAuthAttempt(clientKey, nowMs);
       logDaktariSecurityEvent({
         requestId: reqId,
@@ -1048,7 +1231,7 @@ export async function verifyDaktariAdminRequest(input: {
     actorAdminUid: resolvedUid,
     outcome: 'ALLOWED',
     reasonCode: 'ADMIN_VERIFIED',
-    safeSummary: `Verified administrator ${resolvedUid} authorized.`
+    safeSummary: `Verified administrator ${resolvedUid} (${resolvedAdminLevel}) authorized.`
   });
 
   return {
@@ -1056,7 +1239,590 @@ export async function verifyDaktariAdminRequest(input: {
     statusCode: 200,
     code: 'AUTHORIZED',
     actorAdminUid: resolvedUid,
-    actorEmail: tokenEmail
+    actorEmail: tokenEmail,
+    adminLevel: resolvedAdminLevel,
+    isSuperAdmin: resolvedAdminLevel === 'SUPER_ADMIN',
+    authSource: resolvedAuthSource
+  };
+}
+
+/**
+ * Resolves the server-authoritative Admin status for ANY authenticated Firebase user
+ * (used by `GET /api/admin/governance/me` so frontend AdminRoute & Admin UI never trust
+ * localStorage or `User.role` alone).
+ *
+ * - Missing, malformed, forged, local-only mock, expired, or revoked Bearer tokens -> HTTP 401.
+ * - Valid authenticated Farmer / non-admin -> HTTP 200 with `{ isAdmin: false, isSuperAdmin: false }`.
+ * - Valid authenticated Admin / Super Admin -> HTTP 200 with `{ isAdmin: true, isSuperAdmin, adminLevel }`.
+ */
+export async function resolveAuthenticatedPlatformAdminStatus(input: {
+  headers?: Record<string, any>;
+  clientIp?: string;
+  requestId?: string;
+  nowMs?: number;
+  nodeEnv?: string;
+}): Promise<
+  | {
+      authenticated: true;
+      statusCode: 200;
+      uid: string;
+      email: string | null;
+      isAdmin: boolean;
+      isSuperAdmin: boolean;
+      adminLevel: PlatformAdminLevel | null;
+      authSource: PlatformAdminAuthSource | null;
+    }
+  | {
+      authenticated: false;
+      statusCode: 401 | 429 | 503;
+      code: string;
+      error: string;
+    }
+> {
+  const effectiveNodeEnv = input.nodeEnv || process.env.NODE_ENV || 'production';
+  const nowMs = input.nowMs ?? Date.now();
+  const headers = input.headers || {};
+
+  if (!isAuthServiceAvailable) {
+    return {
+      authenticated: false,
+      statusCode: 503,
+      code: 'AUTH_SERVICE_UNAVAILABLE',
+      error: 'Huduma ya uthibitisho haipatikani kwa sasa (Fail-Closed).'
+    };
+  }
+
+  const rawAuth = headers['authorization'] || headers['Authorization'];
+  const authHeader =
+    typeof rawAuth === 'string'
+      ? rawAuth.trim()
+      : Array.isArray(rawAuth) && typeof rawAuth[0] === 'string'
+      ? rawAuth[0].trim()
+      : '';
+
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return {
+      authenticated: false,
+      statusCode: 401,
+      code: 'UNAUTHENTICATED',
+      error: 'Tokeni ya uthibitisho inahitajika (Authentication required).'
+    };
+  }
+
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    return {
+      authenticated: false,
+      statusCode: 401,
+      code: 'UNAUTHENTICATED',
+      error: 'Tokeni ya uthibitisho inahitajika (Authentication required).'
+    };
+  }
+
+  const verification = await verifyFirebaseBearerToken({
+    token,
+    effectiveNodeEnv,
+    nowMs
+  });
+
+  if (verification.ok === false) {
+    const failedVerification = verification as {
+      ok: false;
+      statusCode: 401 | 503;
+      code: string;
+      error: string;
+    };
+    return {
+      authenticated: false,
+      statusCode: failedVerification.statusCode,
+      code: failedVerification.code,
+      error: failedVerification.error
+    };
+  }
+
+  const claims = (verification as { ok: true; claims: Record<string, any> }).claims;
+  const rawUid = claims.uid || claims.user_id || claims.sub;
+  const uid = typeof rawUid === 'string' ? rawUid.trim() : '';
+  if (!uid || !VALID_ID_REGEX.test(uid)) {
+    return {
+      authenticated: false,
+      statusCode: 401,
+      code: 'INVALID_TOKEN',
+      error: 'Kitambulisho cha mtumiaji hakikupatikana kwenye tokeni.'
+    };
+  }
+  const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : null;
+
+  const adminCheck = await verifyDaktariAdminRequest({
+    headers,
+    clientIp: input.clientIp,
+    requestId: input.requestId,
+    action: 'GET /api/admin/governance/me',
+    nowMs,
+    nodeEnv: effectiveNodeEnv
+  });
+
+  if (adminCheck.statusCode === 503 || adminCheck.statusCode === 429 || adminCheck.statusCode === 401) {
+    return {
+      authenticated: false,
+      statusCode: adminCheck.statusCode,
+      code: adminCheck.code,
+      error: adminCheck.error || 'Uthibitisho umeshindikana.'
+    };
+  }
+
+  if (adminCheck.authorized && adminCheck.actorAdminUid) {
+    return {
+      authenticated: true,
+      statusCode: 200,
+      uid: adminCheck.actorAdminUid,
+      email: adminCheck.actorEmail ?? email,
+      isAdmin: true,
+      isSuperAdmin: Boolean(adminCheck.isSuperAdmin),
+      adminLevel: adminCheck.adminLevel ?? 'ADMIN',
+      authSource: adminCheck.authSource ?? null
+    };
+  }
+
+  return {
+    authenticated: true,
+    statusCode: 200,
+    uid,
+    email,
+    isAdmin: false,
+    isSuperAdmin: false,
+    adminLevel: null,
+    authSource: null
+  };
+}
+
+/**
+ * Phase 1D Step 2: Dedicated Ordinary Authenticated User Verification Helper.
+ *
+ * Strictly separate from `verifyDaktariAdminRequest()` — NEVER checks or grants
+ * admin privileges, NEVER mutates `/users/{uid}` or `User.role`, and keeps an
+ * ordinary farmer strictly `role: 'farmer'`.
+ *
+ * Security Invariants:
+ * 1. Fails closed (`503`) if Firebase Admin Auth or Firestore Admin is unavailable.
+ * 2. Requires `Authorization: Bearer <token>` verified via Firebase Admin SDK
+ *    `verifyIdToken(token, true)` in production (rejects client mock/unsigned JWTs).
+ * 3. Strictly ignores spoofed headers (`x-user-id`, `x-is-admin`, `x-user-role`,
+ *    `x-user-email`), query params, and request body UID/role fields.
+ * 4. Confirms the Firebase Auth user exists and is NOT disabled (`getUser(uid)`).
+ * 5. Confirms the authoritative `/users/{uid}` Firestore document exists and is NOT
+ *    disabled or suspended (`disabled !== true && isSuspended !== true`).
+ * 6. Never logs raw Bearer tokens or sensitive secrets.
+ */
+export async function verifyAuthenticatedFirebaseUser(input: {
+  headers?: Record<string, any>;
+  clientIp?: string;
+  requestId?: string;
+  action?: string;
+  nowMs?: number;
+  nodeEnv?: string;
+}): Promise<DaktariAuthenticatedUserResult> {
+  const reqId = input.requestId || generateRequestId();
+  const action = input.action || 'AUTHENTICATED_USER_REQUEST';
+  const nowMs = input.nowMs ?? Date.now();
+  const effectiveNodeEnv = input.nodeEnv || process.env.NODE_ENV || 'production';
+  const headers = input.headers || {};
+  const clientKey = input.clientIp || String(headers['x-forwarded-for'] || 'local_client');
+
+  // 1. Failed-auth rate limiting
+  const rateCheck = checkFailedAuthRateLimit(clientKey, nowMs);
+  if (!rateCheck.allowed) {
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      outcome: 'RATE_LIMITED_429',
+      reasonCode: 'AUTH_RATE_LIMIT_EXCEEDED',
+      safeSummary: 'Too many failed user authentication attempts from client key.'
+    });
+    return {
+      authenticated: false,
+      statusCode: 429,
+      code: 'RATE_LIMIT_EXCEEDED',
+      error: 'Maombi mengi yaliyoshindwa. Tafadhali subiri kidogo kabla ya kujaribu tena.'
+    };
+  }
+
+  // 2. Fail closed if auth service is marked unavailable
+  if (!isAuthServiceAvailable) {
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      outcome: 'ERROR',
+      reasonCode: 'AUTH_SERVICE_UNAVAILABLE_FAIL_CLOSED',
+      safeSummary: 'Firebase user authentication service unavailable; failing closed.'
+    });
+    return {
+      authenticated: false,
+      statusCode: 503,
+      code: 'AUTH_SERVICE_UNAVAILABLE',
+      error: 'Huduma ya uthibitisho wa mtumiaji haipatikani kwa sasa (Fail-Closed).'
+    };
+  }
+
+  // 3. Extract ONLY Authorization Bearer token (ignore x-user-id / x-user-role / query / body)
+  const rawAuth = headers['authorization'] || headers['Authorization'];
+  const authHeader =
+    typeof rawAuth === 'string'
+      ? rawAuth.trim()
+      : Array.isArray(rawAuth) && typeof rawAuth[0] === 'string'
+      ? rawAuth[0].trim()
+      : '';
+
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    recordFailedAuthAttempt(clientKey, nowMs);
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      outcome: 'DENIED_401',
+      reasonCode: 'MISSING_BEARER_TOKEN',
+      safeSummary: 'Missing Authorization Bearer token for user authentication.'
+    });
+    return {
+      authenticated: false,
+      statusCode: 401,
+      code: 'UNAUTHENTICATED',
+      error: 'Tokeni ya uthibitisho inahitajika (Authentication required).'
+    };
+  }
+
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    recordFailedAuthAttempt(clientKey, nowMs);
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      outcome: 'DENIED_401',
+      reasonCode: 'EMPTY_BEARER_TOKEN',
+      safeSummary: 'Empty Bearer token for user authentication.'
+    });
+    return {
+      authenticated: false,
+      statusCode: 401,
+      code: 'UNAUTHENTICATED',
+      error: 'Tokeni ya uthibitisho inahitajika (Authentication required).'
+    };
+  }
+
+  // 4. Verify Firebase ID Token (Firebase Admin verifyIdToken(token, true) in production)
+  const verification = await verifyFirebaseBearerToken({
+    token,
+    effectiveNodeEnv,
+    nowMs
+  });
+
+  if (verification.ok === false) {
+    const failed = verification as {
+      ok: false;
+      statusCode: 401 | 503;
+      code: string;
+      reasonCode: string;
+      error: string;
+    };
+    if (failed.statusCode === 503) {
+      logDaktariSecurityEvent({
+        requestId: reqId,
+        action,
+        outcome: 'ERROR',
+        reasonCode: failed.reasonCode,
+        safeSummary: 'Firebase Admin ID token verification unavailable; failing closed.'
+      });
+      return {
+        authenticated: false,
+        statusCode: 503,
+        code: failed.code,
+        error: failed.error
+      };
+    }
+
+    recordFailedAuthAttempt(clientKey, nowMs);
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      outcome: 'DENIED_401',
+      reasonCode: failed.reasonCode,
+      safeSummary: `User Bearer token verification failed (${failed.reasonCode}).`
+    });
+    return {
+      authenticated: false,
+      statusCode: 401,
+      code: failed.code,
+      error: failed.error
+    };
+  }
+
+  const verifiedClaims = (verification as { ok: true; claims: Record<string, any> }).claims;
+  const rawUid = verifiedClaims.uid || verifiedClaims.user_id || verifiedClaims.sub;
+  const resolvedUid = typeof rawUid === 'string' ? rawUid.trim() : '';
+
+  if (!resolvedUid || !VALID_ID_REGEX.test(resolvedUid)) {
+    recordFailedAuthAttempt(clientKey, nowMs);
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      outcome: 'DENIED_401',
+      reasonCode: 'MISSING_TOKEN_UID',
+      safeSummary: 'Verified user token missing valid UID claim.'
+    });
+    return {
+      authenticated: false,
+      statusCode: 401,
+      code: 'INVALID_TOKEN',
+      error: 'Kitambulisho cha mtumiaji hakikupatikana kwenye tokeni.'
+    };
+  }
+
+  // 5. Verify Firebase Auth account exists and is NOT disabled via getUser(uid)
+  let authUser: AuthenticatedFirebaseAuthUserRecord | null = null;
+  if (authenticatedUserAuthLookupOverride) {
+    try {
+      authUser = await authenticatedUserAuthLookupOverride(resolvedUid);
+    } catch (err: any) {
+      const errCode = String(err?.code || err?.message || '');
+      if (errCode.includes('user-not-found')) {
+        authUser = null;
+      } else {
+        logDaktariSecurityEvent({
+          requestId: reqId,
+          action,
+          outcome: 'ERROR',
+          reasonCode: 'FIREBASE_AUTH_GET_USER_FAILED',
+          safeSummary: 'Firebase Admin getUser lookup failed; failing closed.'
+        });
+        return {
+          authenticated: false,
+          statusCode: 503,
+          code: 'AUTH_SERVICE_UNAVAILABLE',
+          error: 'Imeshindwa kuthibitisha akaunti ya mtumiaji kwenye Firebase Auth (Fail-Closed).'
+        };
+      }
+    }
+  } else if (firebaseAdminAuthInstance) {
+    try {
+      const record = await firebaseAdminAuthInstance.getUser(resolvedUid);
+      authUser = {
+        uid: record.uid,
+        email: record.email ?? null,
+        emailVerified: record.emailVerified,
+        disabled: record.disabled
+      };
+    } catch (err: any) {
+      const errCode = String(err?.code || err?.message || '');
+      if (errCode.includes('user-not-found')) {
+        authUser = null;
+      } else {
+        logDaktariSecurityEvent({
+          requestId: reqId,
+          action,
+          outcome: 'ERROR',
+          reasonCode: 'FIREBASE_AUTH_GET_USER_FAILED',
+          safeSummary: 'Firebase Admin getUser failed; failing closed.'
+        });
+        return {
+          authenticated: false,
+          statusCode: 503,
+          code: 'AUTH_SERVICE_UNAVAILABLE',
+          error: 'Imeshindwa kuthibitisha akaunti ya mtumiaji kwenye Firebase Auth (Fail-Closed).'
+        };
+      }
+    }
+  } else {
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      outcome: 'ERROR',
+      reasonCode: 'FIREBASE_ADMIN_AUTH_UNAVAILABLE_FAIL_CLOSED',
+      safeSummary: 'Firebase Admin Auth getUser unavailable; failing closed.'
+    });
+    return {
+      authenticated: false,
+      statusCode: 503,
+      code: 'AUTH_SERVICE_UNAVAILABLE',
+      error: 'Huduma ya Firebase Admin Auth haipatikani (Fail-Closed).'
+    };
+  }
+
+  if (!authUser) {
+    recordFailedAuthAttempt(clientKey, nowMs);
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      outcome: 'DENIED_403',
+      reasonCode: 'USER_AUTH_ACCOUNT_NOT_FOUND',
+      safeSummary: 'Verified UID does not exist in Firebase Auth.'
+    });
+    return {
+      authenticated: false,
+      statusCode: 403,
+      code: 'USER_AUTH_ACCOUNT_NOT_FOUND',
+      error: 'Akaunti ya mtumiaji haikupatikana kwenye mfumo wa uthibitisho.'
+    };
+  }
+
+  if (authUser.uid !== resolvedUid) {
+    recordFailedAuthAttempt(clientKey, nowMs);
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      outcome: 'DENIED_403',
+      reasonCode: 'USER_IDENTITY_MISMATCH',
+      safeSummary: 'Firebase Auth user record UID mismatch; failing closed.'
+    });
+    return {
+      authenticated: false,
+      statusCode: 403,
+      code: 'USER_IDENTITY_MISMATCH',
+      error: 'Utambulisho wa akaunti haukulingana.'
+    };
+  }
+
+  if (authUser.disabled === true) {
+    recordFailedAuthAttempt(clientKey, nowMs);
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      outcome: 'DENIED_403',
+      reasonCode: 'USER_ACCOUNT_DISABLED',
+      safeSummary: 'Disabled Firebase Auth user rejected.'
+    });
+    return {
+      authenticated: false,
+      statusCode: 403,
+      code: 'USER_ACCOUNT_DISABLED',
+      error: 'Akaunti ya mtumiaji imezuiwa (Disabled).'
+    };
+  }
+
+  // 6. Verify authoritative /users/{uid} Firestore document exists & is active
+  let userDoc: AuthenticatedUserFirestoreProfileDoc | null = null;
+  if (authenticatedUserFirestoreReaderOverride) {
+    try {
+      userDoc = await authenticatedUserFirestoreReaderOverride(resolvedUid);
+    } catch {
+      logDaktariSecurityEvent({
+        requestId: reqId,
+        action,
+        outcome: 'ERROR',
+        reasonCode: 'USER_FIRESTORE_READ_FAILED',
+        safeSummary: 'Authoritative /users/{uid} Firestore read failed; failing closed.'
+      });
+      return {
+        authenticated: false,
+        statusCode: 503,
+        code: 'FIRESTORE_UNAVAILABLE',
+        error: 'Huduma ya Firestore haipatikani kuthibitisha wasifu wa mtumiaji (Fail-Closed).'
+      };
+    }
+  } else {
+    const fsInit = initDaktariFirebaseAdminFirestore();
+    if (!fsInit.available || !fsInit.firestore) {
+      logDaktariSecurityEvent({
+        requestId: reqId,
+        action,
+        outcome: 'ERROR',
+        reasonCode: 'FIRESTORE_ADMIN_UNAVAILABLE_FAIL_CLOSED',
+        safeSummary: 'Firebase Admin Firestore unavailable for /users/{uid} verification; failing closed.'
+      });
+      return {
+        authenticated: false,
+        statusCode: 503,
+        code: 'FIRESTORE_UNAVAILABLE',
+        error: 'Huduma ya Firestore haipatikani kuthibitisha wasifu wa mtumiaji (Fail-Closed).'
+      };
+    }
+    try {
+      const snap = await fsInit.firestore.collection('users').doc(resolvedUid).get();
+      userDoc = snap.exists
+        ? ((snap.data() as AuthenticatedUserFirestoreProfileDoc) ?? null)
+        : null;
+    } catch {
+      logDaktariSecurityEvent({
+        requestId: reqId,
+        action,
+        outcome: 'ERROR',
+        reasonCode: 'USER_FIRESTORE_READ_FAILED',
+        safeSummary: 'Firestore read of /users/{uid} failed; failing closed.'
+      });
+      return {
+        authenticated: false,
+        statusCode: 503,
+        code: 'FIRESTORE_UNAVAILABLE',
+        error: 'Imeshindwa kusoma wasifu wa mtumiaji kutoka Firestore (Fail-Closed).'
+      };
+    }
+  }
+
+  if (!userDoc) {
+    recordFailedAuthAttempt(clientKey, nowMs);
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      outcome: 'DENIED_403',
+      reasonCode: 'USER_PROFILE_NOT_FOUND',
+      safeSummary: 'Authoritative /users/{uid} document not found.'
+    });
+    return {
+      authenticated: false,
+      statusCode: 403,
+      code: 'USER_PROFILE_NOT_FOUND',
+      error: 'Wasifu wa akaunti ya mtumiaji haikupatikana kwenye mfumo.'
+    };
+  }
+
+  if (userDoc.disabled === true || userDoc.isSuspended === true) {
+    recordFailedAuthAttempt(clientKey, nowMs);
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      outcome: 'DENIED_403',
+      reasonCode: 'USER_ACCOUNT_DISABLED_OR_SUSPENDED',
+      safeSummary: 'Disabled or suspended /users/{uid} account rejected.'
+    });
+    return {
+      authenticated: false,
+      statusCode: 403,
+      code: 'USER_ACCOUNT_DISABLED_OR_SUSPENDED',
+      error: 'Akaunti ya mtumiaji imezuiwa au imesimamishwa.'
+    };
+  }
+
+  // Read-only role resolution — NEVER mutates /users/{uid} or grants privileged roles
+  const resolvedRole =
+    typeof userDoc.role === 'string' && userDoc.role.trim()
+      ? userDoc.role.trim().toLowerCase()
+      : 'farmer';
+  const resolvedEmail =
+    typeof authUser.email === 'string'
+      ? authUser.email.trim().toLowerCase()
+      : typeof verifiedClaims.email === 'string'
+      ? verifiedClaims.email.trim().toLowerCase()
+      : null;
+
+  logDaktariSecurityEvent({
+    requestId: reqId,
+    action,
+    outcome: 'ALLOWED',
+    reasonCode: 'AUTHENTICATED_USER_VERIFIED',
+    safeSummary: 'Authenticated Firebase user verified without role elevation.'
+  });
+
+  return {
+    authenticated: true,
+    statusCode: 200,
+    code: 'AUTHENTICATED',
+    uid: resolvedUid,
+    email: resolvedEmail,
+    emailVerified:
+      typeof authUser.emailVerified === 'boolean'
+        ? authUser.emailVerified
+        : verifiedClaims.email_verified === true,
+    role: resolvedRole,
+    authTimeSeconds:
+      typeof verifiedClaims.auth_time === 'number' ? verifiedClaims.auth_time : null
   };
 }
 
@@ -1081,6 +1847,25 @@ export interface DaktariRegistryPersistenceAdapter {
     credentials?: PrivateProfessionalCredentialsRecord | null;
     auditEvent: ProfessionalRegistryAuditEvent;
   }) => Promise<void>;
+}
+
+export type DaktariRegistrySupportedPersistenceAdapter =
+  | DaktariRegistryPersistenceAdapter
+  | DurableDaktariRegistryPersistenceContract;
+
+function isDurablePersistenceAdapter(
+  adapter: DaktariRegistrySupportedPersistenceAdapter | null | undefined
+): adapter is DurableDaktariRegistryPersistenceContract {
+  return Boolean(
+    adapter &&
+      (adapter as DurableDaktariRegistryPersistenceContract).mode ===
+        'SERVER_ONLY_DURABLE_ADAPTER' &&
+      typeof (adapter as DurableDaktariRegistryPersistenceContract).createProfessionalAtomically ===
+        'function' &&
+      typeof (adapter as DurableDaktariRegistryPersistenceContract).updateProfessionalAtomically ===
+        'function' &&
+      typeof (adapter as DurableDaktariRegistryPersistenceContract).isReady === 'function'
+  );
 }
 
 /**
@@ -1132,18 +1917,471 @@ export interface ListProfessionalsQuery {
 export class DaktariRegistryBackendService {
   private records = new Map<string, ProfessionalRegistryRecord>();
   private privateCredentials = new Map<string, PrivateProfessionalCredentialsRecord>();
+  private publicProjections = new Map<string, PublicDirectoryProfessionalDocument>();
+  private verificationAuthorities = new Map<string, VerificationAuthorityConfig>();
+  private authoritiesHydratedFromFirestore = false;
   private auditEvents: ProfessionalRegistryAuditEvent[] = [];
-  private persistenceAdapter: DaktariRegistryPersistenceAdapter | null = null;
+  private persistenceAdapter: DaktariRegistrySupportedPersistenceAdapter | null = null;
   private simulateAuditWriteFailure = false;
+  private readinessState: DaktariRegistryReadinessState = 'INITIALIZING';
+  private readinessSource: 'FIRESTORE_ADMIN' | 'TEST_ADAPTER' | 'NONE' = 'NONE';
+  private lastHydratedAt: string | null = null;
+  private lastReadinessTransitionAt: string = new Date().toISOString();
+  private readinessReasonCode = 'AWAITING_INITIALIZATION';
+  private readinessMessage = 'Daftari la wataalamu linaanzishwa.';
 
-  public setPersistenceAdapter(adapter: DaktariRegistryPersistenceAdapter | null): void {
+  public getReadinessStatus(): DaktariRegistryReadinessStatus {
+    return {
+      state: this.readinessState,
+      ready: this.readinessState === 'READY',
+      source: this.readinessSource,
+      hydratedProfessionalCount: this.records.size,
+      hydratedAuthorityCount: this.authoritiesHydratedFromFirestore
+        ? this.verificationAuthorities.size
+        : 0,
+      lastHydratedAt: this.lastHydratedAt,
+      lastTransitionAt: this.lastReadinessTransitionAt,
+      reasonCode: this.readinessReasonCode,
+      message: this.readinessMessage
+    };
+  }
+
+  public isRegistryReady(): boolean {
+    return this.readinessState === 'READY';
+  }
+
+  public setReadinessState(
+    state: DaktariRegistryReadinessState,
+    meta?: {
+      reasonCode?: string;
+      message?: string;
+      source?: 'FIRESTORE_ADMIN' | 'TEST_ADAPTER' | 'NONE';
+    }
+  ): void {
+    this.readinessState = state;
+    this.lastReadinessTransitionAt = new Date().toISOString();
+    if (meta?.reasonCode) this.readinessReasonCode = meta.reasonCode;
+    if (meta?.message) this.readinessMessage = meta.message;
+    if (meta?.source) this.readinessSource = meta.source;
+  }
+
+  /**
+   * Clears hydrated runtime caches so stale in-memory data can never be served
+   * when Firestore hydration fails or a post-startup Firestore outage occurs.
+   */
+  public clearHydratedRuntimeState(): void {
+    this.records.clear();
+    this.privateCredentials.clear();
+    this.publicProjections.clear();
+    this.verificationAuthorities.clear();
+    this.authoritiesHydratedFromFirestore = false;
+    this.lastHydratedAt = null;
+  }
+
+  /**
+   * Marks the registry UNAVAILABLE after a post-startup Firestore outage and clears
+   * stale in-memory state so public directory reads fail closed instead of falling back
+   * to stale memory.
+   */
+  public markPersistenceUnavailable(reasonCode = 'POST_STARTUP_FIRESTORE_OUTAGE', message?: string): void {
+    this.clearHydratedRuntimeState();
+    this.setReadinessState('UNAVAILABLE', {
+      reasonCode,
+      message:
+        message ||
+        'Muunganisho wa Firestore umepotea; data ya zamani ya kumbukumbu imefutwa na daftari liko katika hali ya UNAVAILABLE.',
+      source: this.persistenceAdapter && isDurablePersistenceAdapter(this.persistenceAdapter)
+        ? 'FIRESTORE_ADMIN'
+        : 'NONE'
+    });
+  }
+
+  /**
+   * Atomically replaces hydrated runtime professional and verification authority maps
+   * from authoritative Firestore snapshots and transitions readiness to READY.
+   * Preserves all existing statuses, IDs, expiry dates, subscriptions, and demo/legacy flags
+   * without mutating any record, and never attaches private credentials or unique key hashes.
+   */
+  public applyAuthoritativeHydrationSnapshot(snapshot: {
+    professionals: readonly ProfessionalRegistryRecord[];
+    authorities: readonly VerificationAuthorityConfig[];
+    publicProjections?: readonly PublicDirectoryProfessionalDocument[];
+    hydratedAt: string;
+  }): void {
+    const nextRecords = new Map<string, ProfessionalRegistryRecord>();
+    for (const prof of snapshot.professionals) {
+      if (!prof || typeof prof.professionalId !== 'string' || !prof.professionalId.trim()) {
+        continue;
+      }
+      const cleanRecord: Record<string, any> = { ...prof };
+      delete cleanRecord.credentials;
+      delete cleanRecord.privateCredentials;
+      delete cleanRecord.evidenceEntries;
+      delete cleanRecord.currentEvidenceId;
+      delete cleanRecord.evidenceSummary;
+      delete cleanRecord.internalAdminNotes;
+      delete cleanRecord.documentReferenceCode;
+      delete cleanRecord.keyHash;
+      delete cleanRecord.keyId;
+      delete cleanRecord.uniqueKeyId;
+      delete cleanRecord.uniqueRegistryKey;
+      delete cleanRecord.canonicalCompositeKey;
+      nextRecords.set(prof.professionalId, cleanRecord as ProfessionalRegistryRecord);
+    }
+
+    const nextAuthorities = new Map<string, VerificationAuthorityConfig>();
+    for (const auth of snapshot.authorities) {
+      if (!auth || typeof auth.authorityId !== 'string' || !auth.authorityId.trim()) {
+        continue;
+      }
+      nextAuthorities.set(auth.authorityId, {
+        ...auth,
+        applicableCategories: Array.isArray(auth.applicableCategories)
+          ? [...auth.applicableCategories]
+          : []
+      });
+    }
+
+    const nextProjections = new Map<string, PublicDirectoryProfessionalDocument>();
+    if (Array.isArray(snapshot.publicProjections)) {
+      for (const proj of snapshot.publicProjections) {
+        if (proj && typeof proj.professionalId === 'string' && proj.professionalId.trim()) {
+          nextProjections.set(proj.professionalId, {
+            ...proj,
+            serviceArea: { ...proj.serviceArea },
+            livestockSpecialties: [...proj.livestockSpecialties],
+            services: [...proj.services]
+          });
+        }
+      }
+    }
+
+    this.records = nextRecords;
+    this.verificationAuthorities = nextAuthorities;
+    this.publicProjections = nextProjections;
+    this.authoritiesHydratedFromFirestore = true;
+    this.lastHydratedAt = snapshot.hydratedAt;
+    this.setReadinessState('READY', {
+      reasonCode: 'HYDRATION_COMPLETED',
+      message: 'Daftari la wataalamu liko tayari baada ya kupakia data kutoka Firestore.',
+      source: 'FIRESTORE_ADMIN'
+    });
+  }
+
+  public getPublicProjectionSnapshot(
+    professionalId: string
+  ): PublicDirectoryProfessionalDocument | null {
+    const existing = this.publicProjections.get(professionalId);
+    if (!existing) return null;
+    return {
+      ...existing,
+      serviceArea: { ...existing.serviceArea },
+      livestockSpecialties: [...existing.livestockSpecialties],
+      services: [...existing.services]
+    };
+  }
+
+  public listPublicProjectionSnapshots(): PublicDirectoryProfessionalDocument[] {
+    return Array.from(this.publicProjections.values()).map((proj) => ({
+      ...proj,
+      serviceArea: { ...proj.serviceArea },
+      livestockSpecialties: [...proj.livestockSpecialties],
+      services: [...proj.services]
+    }));
+  }
+
+  /**
+   * Reconciles `/publicDirectoryProfessionals` against the authoritative internal
+   * `/professionals` records, `/verificationAuthorities`, accepted credentials, and `referenceTime`.
+   *
+   * Used when:
+   * - A verification authority changes status (e.g. ACTIVE -> INACTIVE/UNCONFIGURED)
+   * - Verification or platform subscription expires
+   * - Server runs scheduled or post-hydration projection consistency verification
+   *
+   * Fails closed on directory exposure if any projection write/delete fails.
+   */
+  public async reconcilePublicDirectoryProjections(options?: {
+    referenceTime?: FirestoreTimestampValue;
+    policy?: ProfessionalEligibilityPolicy;
+    professionalIds?: string[];
+  }): Promise<PublicProjectionRebuildSummary> {
+    this.assertRegistryReadyForRead();
+    const effectivePolicy = this.getAuthoritativePolicy(options?.policy);
+    const nowIso =
+      options?.referenceTime !== undefined
+        ? new Date(parseFirestoreTimestampToMs(options.referenceTime) ?? Date.now()).toISOString()
+        : new Date().toISOString();
+
+    const targetIds =
+      Array.isArray(options?.professionalIds) && options!.professionalIds.length > 0
+        ? options!.professionalIds
+        : Array.from(new Set([...this.records.keys(), ...this.publicProjections.keys()]));
+
+    let rebuiltEligibleCount = 0;
+    let removedStaleCount = 0;
+    let failedCount = 0;
+
+    const durableAdapter =
+      this.persistenceAdapter && isDurablePersistenceAdapter(this.persistenceAdapter)
+        ? this.persistenceAdapter
+        : null;
+
+    for (const profId of targetIds) {
+      const record = this.records.get(profId);
+      const requireAcceptedEvidence = effectivePolicy?.requireAcceptedEvidence !== false;
+      const credCheck =
+        record && requireAcceptedEvidence
+          ? this.hasValidAcceptedCredentialEvidence(profId, record, { policy: effectivePolicy })
+          : { valid: Boolean(record) };
+
+      const buildRes = buildAuthoritativePublicDirectoryProjection(record, {
+        hasAcceptedCredentialEvidence: credCheck.valid,
+        referenceTime: options?.referenceTime,
+        policy: effectivePolicy,
+        nowIso
+      });
+      const syncInput = buildProjectionSyncInput(buildRes);
+
+      if (
+        durableAdapter &&
+        typeof durableAdapter.syncPublicDirectoryProjectionAtomically === 'function'
+      ) {
+        const syncRes = await durableAdapter.syncPublicDirectoryProjectionAtomically(
+          profId,
+          syncInput
+        );
+        if (syncRes.ok === false) {
+          failedCount += 1;
+          // Fail closed for directory exposure: never keep a potentially stale projection visible
+          this.publicProjections.delete(profId);
+          logDaktariSecurityEvent({
+            requestId: generateRequestId(),
+            action: 'RECONCILE_PUBLIC_PROJECTION',
+            professionalId: profId,
+            actorAdminUid: null,
+            outcome: 'ERROR',
+            reasonCode: syncRes.errorCode,
+            safeSummary: `Public directory projection sync failed for ${profId}; failed closed.`
+          });
+          if (syncRes.errorCode === 'PERSISTENCE_UNAVAILABLE') {
+            this.markPersistenceUnavailable('POST_STARTUP_FIRESTORE_OUTAGE', syncRes.message);
+            throw new DaktariRegistryHttpError(503, 'PERSISTENCE_UNAVAILABLE', syncRes.message);
+          }
+          throw new DaktariRegistryHttpError(
+            syncRes.httpStatus,
+            syncRes.errorCode,
+            syncRes.message
+          );
+        }
+        if (syncRes.action === 'DELETED') {
+          removedStaleCount += 1;
+        }
+      } else if (syncInput.action === 'DELETE' && this.publicProjections.has(profId)) {
+        removedStaleCount += 1;
+      }
+
+      if (buildRes.eligible) {
+        this.publicProjections.set(profId, buildRes.projection);
+        rebuiltEligibleCount += 1;
+      } else {
+        this.publicProjections.delete(profId);
+      }
+    }
+
+    return {
+      rebuiltEligibleCount,
+      removedStaleCount,
+      failedCount,
+      rebuiltAt: nowIso
+    };
+  }
+
+  /**
+   * Updates an authoritative verification authority configuration in runtime state and
+   * immediately reconciles all affected `/publicDirectoryProfessionals` projections so
+   * deactivating an authority (ACTIVE -> INACTIVE / UNCONFIGURED) removes affected
+   * professionals from the public directory atomically.
+   */
+  public async updateVerificationAuthorityConfig(
+    actorAdminUid: string,
+    authorityConfig: VerificationAuthorityConfig,
+    options?: { referenceTime?: FirestoreTimestampValue }
+  ): Promise<{
+    authority: VerificationAuthorityConfig;
+    reconciliation: PublicProjectionRebuildSummary;
+  }> {
+    if (!actorAdminUid || !VALID_ID_REGEX.test(actorAdminUid)) {
+      throw new DaktariRegistryHttpError(
+        401,
+        'INVALID_ACTOR_UID',
+        'Verified server-side actorAdminUid is required.'
+      );
+    }
+    this.assertRegistryReadyForRead();
+
+    if (!this.authoritiesHydratedFromFirestore) {
+      for (const defAuth of DEFAULT_VERIFICATION_AUTHORITY_CONFIGS) {
+        this.verificationAuthorities.set(defAuth.authorityId, {
+          ...defAuth,
+          applicableCategories: [...defAuth.applicableCategories]
+        });
+      }
+      this.authoritiesHydratedFromFirestore = true;
+    }
+
+    const updatedAuthority: VerificationAuthorityConfig = {
+      ...authorityConfig,
+      applicableCategories: [...authorityConfig.applicableCategories],
+      updatedAt:
+        options?.referenceTime !== undefined
+          ? new Date(parseFirestoreTimestampToMs(options.referenceTime) ?? Date.now()).toISOString()
+          : new Date().toISOString()
+    };
+
+    const previousAuthority = this.verificationAuthorities.get(updatedAuthority.authorityId);
+    this.verificationAuthorities.set(updatedAuthority.authorityId, updatedAuthority);
+
+    try {
+      const reconciliation = await this.reconcilePublicDirectoryProjections({
+        referenceTime: options?.referenceTime
+      });
+      return { authority: updatedAuthority, reconciliation };
+    } catch (err) {
+      // Fail closed on directory exposure and restore authority snapshot if persistence remained READY
+      if (this.readinessState === 'READY') {
+        if (previousAuthority) {
+          this.verificationAuthorities.set(updatedAuthority.authorityId, previousAuthority);
+        } else {
+          this.verificationAuthorities.delete(updatedAuthority.authorityId);
+        }
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Returns hydrated Firestore verification authorities when hydrated, or canonical
+   * defaults when running in non-hydrated standalone unit test mode.
+   */
+  public getVerificationAuthorities(): VerificationAuthorityConfig[] {
+    if (this.authoritiesHydratedFromFirestore) {
+      return Array.from(this.verificationAuthorities.values()).map((a) => ({
+        ...a,
+        applicableCategories: [...a.applicableCategories]
+      }));
+    }
+    return DEFAULT_VERIFICATION_AUTHORITY_CONFIGS.map((a) => ({
+      ...a,
+      applicableCategories: [...a.applicableCategories]
+    }));
+  }
+
+  private getAuthoritativePolicy(
+    policy?: ProfessionalEligibilityPolicy
+  ): ProfessionalEligibilityPolicy | undefined {
+    if (policy?.authorities) {
+      return policy;
+    }
+    if (this.authoritiesHydratedFromFirestore) {
+      return {
+        ...policy,
+        authorities: this.getVerificationAuthorities()
+      };
+    }
+    return policy;
+  }
+
+  /**
+   * Fail-closed readiness guard for registry reads and mutations.
+   * Ensures requests before READY (INITIALIZING), after failed hydration (HYDRATION_FAILED),
+   * or during Firestore outage (UNAVAILABLE) receive HTTP 503 instead of stale memory.
+   */
+  public assertRegistryReadyForRead(): void {
+    if (
+      this.persistenceAdapter &&
+      isDurablePersistenceAdapter(this.persistenceAdapter) &&
+      !this.persistenceAdapter.isReady()
+    ) {
+      throw new DaktariRegistryHttpError(
+        503,
+        'PERSISTENCE_UNAVAILABLE',
+        'Huduma ya hifadhidata ya daftari la wataalamu haipatikani kwa sasa (PERSISTENCE_UNAVAILABLE).'
+      );
+    }
+    if (this.readinessState === 'READY') {
+      return;
+    }
+    if (this.readinessState === 'INITIALIZING') {
+      throw new DaktariRegistryHttpError(
+        503,
+        'REGISTRY_INITIALIZING',
+        'Daftari la wataalamu bado linaanzishwa kutoka hifadhidata. Tafadhali jaribu tena baada ya muda mfupi.'
+      );
+    }
+    if (this.readinessState === 'HYDRATION_FAILED') {
+      throw new DaktariRegistryHttpError(
+        503,
+        'REGISTRY_HYDRATION_FAILED',
+        'Imeshindwa kupakia daftari la wataalamu kutoka hifadhidata (HYDRATION_FAILED). Hakuna data ya zamani inayotolewa.'
+      );
+    }
+    throw new DaktariRegistryHttpError(
+      503,
+      'PERSISTENCE_UNAVAILABLE',
+      'Huduma ya daftari la wataalamu haipatikani kwa sasa (PERSISTENCE_UNAVAILABLE).'
+    );
+  }
+
+  public setPersistenceAdapter(
+    adapter: DaktariRegistrySupportedPersistenceAdapter | null,
+    options?: { requireHydration?: boolean }
+  ): void {
     this.persistenceAdapter = adapter;
+    if (!adapter || (isDurablePersistenceAdapter(adapter) && !adapter.isReady())) {
+      this.setReadinessState('UNAVAILABLE', {
+        reasonCode: 'PERSISTENCE_UNAVAILABLE',
+        message: 'Huduma ya kuhifadhi kumbukumbu za daftari haipatikani kwa sasa.',
+        source: 'NONE'
+      });
+      return;
+    }
+
+    const source = isDurablePersistenceAdapter(adapter) ? 'FIRESTORE_ADMIN' : 'TEST_ADAPTER';
+    if (options?.requireHydration === true) {
+      this.setReadinessState('INITIALIZING', {
+        reasonCode: 'AWAITING_HYDRATION',
+        message: 'Daftari la wataalamu linasubiri upakiaji wa data kutoka Firestore.',
+        source
+      });
+      return;
+    }
+
+    this.setReadinessState('READY', {
+      reasonCode: 'ADAPTER_READY',
+      message: 'Registry persistence adapter iko tayari.',
+      source
+    });
   }
 
   public hasPersistenceAdapter(): boolean {
-    return Boolean(
-      this.persistenceAdapter && typeof this.persistenceAdapter.commitAtomicMutation === 'function'
-    );
+    if (!this.persistenceAdapter) return false;
+    if (isDurablePersistenceAdapter(this.persistenceAdapter)) {
+      return this.persistenceAdapter.isReady();
+    }
+    return typeof this.persistenceAdapter.commitAtomicMutation === 'function';
+  }
+
+  /**
+   * Read-only accessor returning the active server-only durable Firestore persistence
+   * adapter (or `null` if unavailable). Used by Phase 1D Step 3 HTTP routes so all
+   * account-link reads and transactions go straight to authoritative Firestore.
+   */
+  public getDurablePersistenceAdapter(): DurableDaktariRegistryPersistenceContract | null {
+    if (this.persistenceAdapter && isDurablePersistenceAdapter(this.persistenceAdapter)) {
+      return this.persistenceAdapter;
+    }
+    return null;
   }
 
   /**
@@ -1157,7 +2395,11 @@ export class DaktariRegistryBackendService {
   public resetStoreForTesting(): void {
     this.records.clear();
     this.privateCredentials.clear();
+    this.publicProjections.clear();
+    this.verificationAuthorities.clear();
+    this.authoritiesHydratedFromFirestore = false;
     this.auditEvents = [];
+    this.lastHydratedAt = null;
     this.simulateAuditWriteFailure = false;
   }
 
@@ -1204,6 +2446,59 @@ export class DaktariRegistryBackendService {
   }
 
   /**
+   * Step 3.5 Corrective Fix:
+   * Because cold-start hydration intentionally skips bulk-loading `/professionalCredentials`,
+   * admin operations that inspect or mutate a single professional's credentials after a
+   * server restart must load that single credential document on demand from the durable
+   * Firestore adapter (never bulk-reading the collection) and fail closed (HTTP 503) on outage.
+   */
+  private async ensurePrivateCredentialsLoaded(
+    professionalId: string
+  ): Promise<PrivateProfessionalCredentialsRecord | null> {
+    const cached = this.privateCredentials.get(professionalId);
+    if (cached) {
+      return this.cloneCredentialsRecord(cached);
+    }
+
+    const adapter = this.persistenceAdapter;
+    if (
+      !adapter ||
+      !isDurablePersistenceAdapter(adapter) ||
+      typeof adapter.getCredentialsByProfessionalId !== 'function'
+    ) {
+      return null;
+    }
+
+    if (!adapter.isReady()) {
+      throw new DaktariRegistryHttpError(
+        503,
+        'PERSISTENCE_UNAVAILABLE',
+        'Hifadhidata ya Firestore Admin haipatikani kupata rekodi ya vyeti (PERSISTENCE_UNAVAILABLE).'
+      );
+    }
+
+    try {
+      const liveCred = await adapter.getCredentialsByProfessionalId(professionalId);
+      if (liveCred) {
+        const cloned = this.cloneCredentialsRecord(liveCred);
+        this.privateCredentials.set(professionalId, cloned);
+        return this.cloneCredentialsRecord(cloned);
+      }
+      return null;
+    } catch {
+      this.markPersistenceUnavailable(
+        'ON_DEMAND_CREDENTIALS_READ_FAILED',
+        'Imeshindwa kusoma rekodi binafsi ya vyeti kutoka Firestore; maombi yamekataliwa kwa usalama.'
+      );
+      throw new DaktariRegistryHttpError(
+        503,
+        'PERSISTENCE_UNAVAILABLE',
+        'Imeshindwa kusoma rekodi ya vyeti kutoka Firestore (PERSISTENCE_UNAVAILABLE).'
+      );
+    }
+  }
+
+  /**
    * Validates that a real, well-formed, accepted credential evidence entry exists in
    * `privateCredentials`, is associated with `professionalId`, and supports the
    * professional's category, verification authority, registration number, and expiry date.
@@ -1213,6 +2508,7 @@ export class DaktariRegistryBackendService {
     record: Partial<ProfessionalRegistryRecord> | null | undefined,
     options?: {
       policy?: ProfessionalEligibilityPolicy;
+      overrideCredentials?: PrivateProfessionalCredentialsRecord | null;
     }
   ): {
     valid: boolean;
@@ -1227,7 +2523,10 @@ export class DaktariRegistryBackendService {
       return { valid: false, reasonCode: 'RECORD_EVIDENCE_STATUS_NOT_ACCEPTED' };
     }
 
-    const cred = this.privateCredentials.get(professionalId);
+    const cred =
+      options?.overrideCredentials !== undefined
+        ? options.overrideCredentials
+        : this.privateCredentials.get(professionalId);
     if (!cred || typeof cred !== 'object') {
       return { valid: false, reasonCode: 'MISSING_CREDENTIAL_RECORD' };
     }
@@ -1371,6 +2670,7 @@ export class DaktariRegistryBackendService {
   private async executeAtomicMutation(params: {
     actorAdminUid: string;
     professionalId: string;
+    operation?: 'CREATE' | 'UPDATE';
     evidenceId?: string | null;
     action?: string | null;
     eventType: ProfessionalRegistryAuditEventType;
@@ -1392,16 +2692,15 @@ export class DaktariRegistryBackendService {
       );
     }
 
-    if (
-      !this.persistenceAdapter ||
-      typeof this.persistenceAdapter.commitAtomicMutation !== 'function'
-    ) {
+    if (!this.hasPersistenceAdapter() || !this.persistenceAdapter) {
       throw new DaktariRegistryHttpError(
         503,
         'PERSISTENCE_UNAVAILABLE',
         'Huduma ya kuhifadhi kumbukumbu za daftari haipatikani kwa sasa (PERSISTENCE_UNAVAILABLE). Hakuna mabadiliko yaliyohifadhiwa.'
       );
     }
+
+    this.assertRegistryReadyForRead();
 
     const nowIso = new Date().toISOString();
     const auditEvent: ProfessionalRegistryAuditEvent = {
@@ -1431,21 +2730,169 @@ export class DaktariRegistryBackendService {
     const prevRecord = this.records.get(params.professionalId)
       ? { ...this.records.get(params.professionalId)! }
       : undefined;
+    const effectiveOperation: 'CREATE' | 'UPDATE' =
+      params.operation ?? (prevRecord ? 'UPDATE' : 'CREATE');
+    if (
+      effectiveOperation === 'UPDATE' &&
+      params.nextCredentials === undefined &&
+      !this.privateCredentials.has(params.professionalId)
+    ) {
+      await this.ensurePrivateCredentialsLoaded(params.professionalId);
+    }
     const prevCred = this.privateCredentials.get(params.professionalId)
       ? this.cloneCredentialsRecord(this.privateCredentials.get(params.professionalId)!)
       : undefined;
+    const prevProjection = this.publicProjections.get(params.professionalId)
+      ? {
+          ...this.publicProjections.get(params.professionalId)!,
+          serviceArea: { ...this.publicProjections.get(params.professionalId)!.serviceArea },
+          livestockSpecialties: [
+            ...this.publicProjections.get(params.professionalId)!.livestockSpecialties
+          ],
+          services: [...this.publicProjections.get(params.professionalId)!.services]
+        }
+      : undefined;
     const prevAuditLen = this.auditEvents.length;
+
+    // Compute authoritative public directory projection sync strictly from Option A eligibility
+    const effectivePolicy = this.getAuthoritativePolicy();
+    const candidateCredForProjection =
+      params.nextCredentials !== undefined ? params.nextCredentials : prevCred ?? null;
+    const evidenceCheckForProjection = this.hasValidAcceptedCredentialEvidence(
+      params.professionalId,
+      params.nextRecord,
+      {
+        policy: effectivePolicy,
+        overrideCredentials: candidateCredForProjection
+      }
+    );
+    const projectionBuild = buildAuthoritativePublicDirectoryProjection(params.nextRecord, {
+      hasAcceptedCredentialEvidence: evidenceCheckForProjection.valid,
+      policy: effectivePolicy,
+      nowIso
+    });
+    const publicProjectionSync = buildProjectionSyncInput(projectionBuild);
 
     try {
       if (this.simulateAuditWriteFailure) {
         throw new Error('SIMULATED_ATOMIC_AUDIT_WRITE_FAILURE');
       }
 
-      await this.persistenceAdapter.commitAtomicMutation({
-        record: params.nextRecord,
-        credentials: params.nextCredentials,
-        auditEvent
-      });
+      if (isDurablePersistenceAdapter(this.persistenceAdapter)) {
+        if (effectiveOperation === 'CREATE') {
+          let uniqueRegistryKey: ProfessionalUniqueRegistryKey | null = null;
+          if (
+            params.nextRecord.verificationAuthority &&
+            params.nextRecord.authorityRegistrationNumber
+          ) {
+            const builtKey = buildProfessionalUniqueRegistryKeyRecord({
+              keyInput: {
+                verificationAuthority: params.nextRecord.verificationAuthority,
+                professionalCategory: params.nextRecord.professionalCategory,
+                authorityRegistrationNumber: params.nextRecord.authorityRegistrationNumber
+              },
+              professionalId: params.professionalId,
+              timestamp: nowIso,
+              actorAdminUid: params.actorAdminUid,
+              status: 'ACTIVE'
+            });
+            if (builtKey.ok === false) {
+              throw new DaktariRegistryHttpError(400, builtKey.errorCode, builtKey.message);
+            }
+            uniqueRegistryKey = builtKey.record;
+          }
+
+          const commitResult = await this.persistenceAdapter.createProfessionalAtomically({
+            professional: params.nextRecord,
+            credentials: params.nextCredentials ?? null,
+            auditEvent,
+            uniqueRegistryKey,
+            publicProjectionSync
+          });
+          if (commitResult.ok === false) {
+            if (commitResult.errorCode === 'PERSISTENCE_UNAVAILABLE') {
+              this.markPersistenceUnavailable('POST_STARTUP_FIRESTORE_OUTAGE', commitResult.message);
+            }
+            throw new DaktariRegistryHttpError(
+              commitResult.httpStatus,
+              commitResult.errorCode,
+              commitResult.message
+            );
+          }
+        } else {
+          let prevKeyId: string | null = null;
+          if (prevRecord?.verificationAuthority && prevRecord?.authorityRegistrationNumber) {
+            const prevKeyRes = generateProfessionalUniqueRegistryKey({
+              verificationAuthority: prevRecord.verificationAuthority,
+              professionalCategory: prevRecord.professionalCategory,
+              authorityRegistrationNumber: prevRecord.authorityRegistrationNumber
+            });
+            if (prevKeyRes.ok) {
+              prevKeyId = prevKeyRes.documentId;
+            }
+          }
+
+          let nextKeyRecord: ProfessionalUniqueRegistryKey | null = null;
+          if (
+            params.nextRecord.verificationAuthority &&
+            params.nextRecord.authorityRegistrationNumber
+          ) {
+            const builtNextKey = buildProfessionalUniqueRegistryKeyRecord({
+              keyInput: {
+                verificationAuthority: params.nextRecord.verificationAuthority,
+                professionalCategory: params.nextRecord.professionalCategory,
+                authorityRegistrationNumber: params.nextRecord.authorityRegistrationNumber
+              },
+              professionalId: params.professionalId,
+              timestamp: nowIso,
+              actorAdminUid: params.actorAdminUid,
+              status: 'ACTIVE'
+            });
+            if (builtNextKey.ok === false) {
+              throw new DaktariRegistryHttpError(
+                400,
+                builtNextKey.errorCode,
+                builtNextKey.message
+              );
+            }
+            nextKeyRecord = builtNextKey.record;
+          }
+
+          const nextKeyId = nextKeyRecord?.keyId ?? null;
+          const uniqueRegistryKeyTransition: RegistryUniqueKeyTransition | null =
+            prevKeyId !== nextKeyId
+              ? {
+                  releasePreviousKeyId: prevKeyId,
+                  reserveNewKey: nextKeyRecord
+                }
+              : null;
+
+          const commitResult = await this.persistenceAdapter.updateProfessionalAtomically({
+            professional: params.nextRecord,
+            credentials: params.nextCredentials ?? null,
+            auditEvent,
+            uniqueRegistryKeyTransition,
+            publicProjectionSync,
+            expectedPreviousUpdatedAt: prevRecord?.updatedAt ?? null
+          });
+          if (commitResult.ok === false) {
+            if (commitResult.errorCode === 'PERSISTENCE_UNAVAILABLE') {
+              this.markPersistenceUnavailable('POST_STARTUP_FIRESTORE_OUTAGE', commitResult.message);
+            }
+            throw new DaktariRegistryHttpError(
+              commitResult.httpStatus,
+              commitResult.errorCode,
+              commitResult.message
+            );
+          }
+        }
+      } else {
+        await this.persistenceAdapter.commitAtomicMutation({
+          record: params.nextRecord,
+          credentials: params.nextCredentials,
+          auditEvent
+        });
+      }
 
       this.records.set(params.professionalId, { ...params.nextRecord });
       if (params.nextCredentials) {
@@ -1454,6 +2901,11 @@ export class DaktariRegistryBackendService {
           this.cloneCredentialsRecord(params.nextCredentials)
         );
       }
+      if (projectionBuild.eligible) {
+        this.publicProjections.set(params.professionalId, projectionBuild.projection);
+      } else {
+        this.publicProjections.delete(params.professionalId);
+      }
       this.auditEvents.push(auditEvent);
 
       return {
@@ -1461,79 +2913,57 @@ export class DaktariRegistryBackendService {
         auditEvent
       };
     } catch (err: any) {
-      // Atomic Rollback: restore previous state so partial mutation never persists
-      if (prevRecord) {
-        this.records.set(params.professionalId, prevRecord);
-      } else {
-        this.records.delete(params.professionalId);
-      }
-      if (prevCred) {
-        this.privateCredentials.set(params.professionalId, prevCred);
-      } else {
-        this.privateCredentials.delete(params.professionalId);
+      // Atomic Rollback: restore previous state ONLY if persistence is still available.
+      // On a post-startup Firestore outage (`PERSISTENCE_UNAVAILABLE`), stale memory remains cleared!
+      if (this.readinessState === 'READY') {
+        if (prevRecord) {
+          this.records.set(params.professionalId, prevRecord);
+        } else {
+          this.records.delete(params.professionalId);
+        }
+        if (prevCred) {
+          this.privateCredentials.set(params.professionalId, prevCred);
+        } else {
+          this.privateCredentials.delete(params.professionalId);
+        }
+        // Fail closed for public directory exposure when a revocation/ineligible transition failed
+        if (projectionBuild.eligible === false) {
+          this.publicProjections.delete(params.professionalId);
+        } else if (prevProjection) {
+          this.publicProjections.set(params.professionalId, prevProjection);
+        } else {
+          this.publicProjections.delete(params.professionalId);
+        }
       }
       this.auditEvents.length = prevAuditLen;
+
+      logDaktariSecurityEvent({
+        requestId: generateRequestId(),
+        action: params.eventType,
+        professionalId: params.professionalId,
+        actorAdminUid: params.actorAdminUid,
+        outcome: 'ERROR',
+        reasonCode:
+          err instanceof DaktariRegistryHttpError ? err.errorCode : 'ATOMIC_MUTATION_ABORTED',
+        safeSummary: `Atomic mutation aborted for ${params.professionalId}; state rolled back without leaking private data.`
+      });
+
+      if (err instanceof DaktariRegistryHttpError) {
+        throw err;
+      }
 
       throw new DaktariRegistryHttpError(
         500,
         'ATOMIC_MUTATION_ABORTED',
-        `Mabadiliko yamesitishwa kwa usalama kwa sababu kumbukumbu ya ukaguzi (audit) haikuweza kuhifadhiwa: ${
-          err?.message || 'Unknown error'
-        }`
+        'Mabadiliko yamesitishwa kwa usalama kwa sababu muamala wa kuhifadhi kumbukumbu za daftari na ukaguzi umeshindikana.'
       );
     }
   }
 
-  /**
-   * Validates an optional `userId` link:
-   * - Must be a valid non-empty ID
-   * - The referenced user account must exist and not be disabled
-   * - Must not already be linked to another professional record
-   */
-  private validateOptionalUserIdLink(
-    userId: unknown,
-    currentProfessionalId?: string
-  ): string | null {
-    if (userId === undefined || userId === null || userId === '') {
-      return null;
-    }
-    if (typeof userId !== 'string') {
-      throw new DaktariRegistryHttpError(
-        400,
-        'INVALID_USER_LINK',
-        'Kitambulisho cha mtumiaji (userId) si sahihi.'
-      );
-    }
-    const trimmed = userId.trim();
-    if (!VALID_ID_REGEX.test(trimmed)) {
-      throw new DaktariRegistryHttpError(
-        400,
-        'INVALID_USER_LINK',
-        'Muundo wa userId si sahihi.'
-      );
-    }
-
-    const userAccount = getTrustedServerUser(trimmed);
-    if (!userAccount || userAccount.disabled) {
-      throw new DaktariRegistryHttpError(
-        400,
-        'USER_ACCOUNT_NOT_FOUND',
-        'Akaunti ya mtumiaji iliyotajwa kwenye userId haipo au imezuiwa.'
-      );
-    }
-
-    for (const [profId, rec] of this.records.entries()) {
-      if (rec.userId === trimmed && profId !== currentProfessionalId) {
-        throw new DaktariRegistryHttpError(
-          409,
-          'DUPLICATE_USER_LINK',
-          'Akaunti hii ya mtumiaji tayari imeunganishwa na rekodi nyingine ya mtaalamu.'
-        );
-      }
-    }
-
-    return trimmed;
-  }
+  // Phase 1D Step 2: Generic `validateOptionalUserIdLink` intentionally removed.
+  // Account ownership (`userId`, `accountLinkStatus`, etc.) can NEVER be assigned
+  // or modified via generic create/update paths; it is exclusively controlled by
+  // dedicated atomic linking/unlinking transactions.
 
   // --------------------------------------------------------------------------
   // A. CREATE PROFESSIONAL (POST /api/admin/daktari/professionals)
@@ -1611,6 +3041,35 @@ export class DaktariRegistryBackendService {
       );
     }
 
+    // Phase 1D Step 2: Account-linking ownership fields cannot be assigned on generic create.
+    // `userId` must be omitted or explicitly `null`; linking occurs only through one-time code redemption.
+    if (
+      (payload.userId !== undefined && payload.userId !== null) ||
+      (payload.accountLinkStatus !== undefined && payload.accountLinkStatus !== 'UNLINKED') ||
+      (payload.accountLinkedAt !== undefined && payload.accountLinkedAt !== null) ||
+      (payload.accountUnlinkedAt !== undefined && payload.accountUnlinkedAt !== null) ||
+      (payload.accountLinkMethod !== undefined && payload.accountLinkMethod !== null) ||
+      (payload.accountLinkedByActorUid !== undefined && payload.accountLinkedByActorUid !== null) ||
+      (payload.activeLinkTokenId !== undefined && payload.activeLinkTokenId !== null) ||
+      (payload.activeLinkTokenHash !== undefined && payload.activeLinkTokenHash !== null) ||
+      payload.tokenId !== undefined ||
+      payload.codeHash !== undefined ||
+      payload.tokenHash !== undefined ||
+      payload.rawCode !== undefined ||
+      payload.rawSecret !== undefined ||
+      payload.linkingCode !== undefined ||
+      payload.normalizedCode !== undefined ||
+      payload.normalizedSecret !== undefined ||
+      payload.canonicalSecret !== undefined ||
+      payload.secret !== undefined
+    ) {
+      throw new DaktariRegistryHttpError(
+        400,
+        'ACCOUNT_LINK_FIELD_FORBIDDEN',
+        'Huruhusiwi kuweka userId au hali ya muunganisho wa akaunti wakati wa kuunda rekodi ya mtaalamu. Tumia mfumo rasmi wa kodi ya kuunganisha akaunti.'
+      );
+    }
+
     // 2. Validate required profile fields
     const fullName = typeof payload.fullName === 'string' ? payload.fullName.trim() : '';
     if (!fullName || fullName.length < 2 || fullName.length > 160) {
@@ -1643,11 +3102,16 @@ export class DaktariRegistryBackendService {
     }
 
     // 3. Validate optional verificationAuthority compatibility if supplied
+    const authoritativeAuthorities = this.getVerificationAuthorities();
     let verificationAuthority: string | null = null;
     if (payload.verificationAuthority !== undefined && payload.verificationAuthority !== null && payload.verificationAuthority !== '') {
       if (
         typeof payload.verificationAuthority !== 'string' ||
-        !isAuthorityCompatibleWithCategory(payload.verificationAuthority, category)
+        !isAuthorityCompatibleWithCategory(
+          payload.verificationAuthority,
+          category,
+          authoritativeAuthorities
+        )
       ) {
         throw new DaktariRegistryHttpError(
           400,
@@ -1666,8 +3130,8 @@ export class DaktariRegistryBackendService {
         ? payload.authorityRegistrationNumber.trim()
         : null;
 
-    // 4. Validate optional userId link
-    const validatedUserId = this.validateOptionalUserIdLink(payload.userId);
+    // 4. Phase 1D Step 2: Every newly created professional starts strictly unlinked
+    const validatedUserId: string | null = null;
 
     // 5. Generate server-side independent professionalId
     const professionalId = generateProfessionalRegistryId();
@@ -1688,6 +3152,13 @@ export class DaktariRegistryBackendService {
     const newRecord: ProfessionalRegistryRecord = {
       professionalId,
       userId: validatedUserId,
+      accountLinkStatus: 'UNLINKED',
+      accountLinkedAt: null,
+      accountUnlinkedAt: null,
+      accountLinkMethod: null,
+      accountLinkedByActorUid: null,
+      activeLinkTokenId: null,
+      activeLinkTokenHash: null,
       fullName,
       professionalTitle:
         typeof payload.professionalTitle === 'string' && payload.professionalTitle.trim()
@@ -1714,6 +3185,10 @@ export class DaktariRegistryBackendService {
         typeof payload.whatsapp === 'string' && payload.whatsapp.trim()
           ? payload.whatsapp.trim()
           : phone,
+      publicContactSharingApproved:
+        typeof payload.publicContactSharingApproved === 'boolean'
+          ? payload.publicContactSharingApproved
+          : true,
       bio: typeof payload.bio === 'string' ? payload.bio.trim().slice(0, 2000) : '',
       profileImage:
         typeof payload.profileImage === 'string' ? payload.profileImage.trim() : '',
@@ -1752,6 +3227,7 @@ export class DaktariRegistryBackendService {
     return this.executeAtomicMutation({
       actorAdminUid,
       professionalId,
+      operation: 'CREATE',
       eventType: 'PROFESSIONAL_CREATED',
       reason:
         typeof payload.reason === 'string' && payload.reason.trim()
@@ -1853,48 +3329,59 @@ export class DaktariRegistryBackendService {
     limit?: number;
     offset?: number;
   }): {
-    professionals: ProfessionalProfile[];
+    professionals: SafePublicDirectoryProfessional[];
     total: number;
     limit: number;
     offset: number;
   } {
-    let items = Array.from(this.records.values()).filter((rec) => {
-      const evalResult = evaluateProfessionalPublicEligibility(rec, {
-        referenceTime: query?.referenceTime,
-        policy: query?.policy
-      });
-      if (!evalResult.eligible) return false;
-      const requireAcceptedEvidence = query?.policy?.requireAcceptedEvidence !== false;
-      if (requireAcceptedEvidence) {
-        const credCheck = this.hasValidAcceptedCredentialEvidence(rec.professionalId, rec, {
-          policy: query?.policy
-        });
-        if (!credCheck.valid) return false;
-      }
-      return true;
-    });
+    // Fail-closed readiness check: never serve stale memory during INITIALIZING / UNAVAILABLE / HYDRATION_FAILED
+    this.assertRegistryReadyForRead();
 
+    const effectivePolicy = this.getAuthoritativePolicy(query?.policy);
+    const requireAcceptedEvidence = effectivePolicy?.requireAcceptedEvidence !== false;
+
+    const projections: PublicDirectoryProfessionalDocument[] = [];
+    for (const rec of this.records.values()) {
+      const credCheck = requireAcceptedEvidence
+        ? this.hasValidAcceptedCredentialEvidence(rec.professionalId, rec, {
+            policy: effectivePolicy
+          })
+        : { valid: true };
+
+      const buildRes = buildAuthoritativePublicDirectoryProjection(rec, {
+        hasAcceptedCredentialEvidence: credCheck.valid,
+        referenceTime: query?.referenceTime,
+        policy: effectivePolicy
+      });
+
+      if (buildRes.eligible) {
+        projections.push(buildRes.projection);
+      }
+    }
+
+    let filtered = projections;
     if (query?.category) {
-      items = items.filter((r) => r.professionalCategory === query.category);
+      filtered = filtered.filter((p) => p.category === query.category);
     }
     if (query?.region) {
       const regLower = query.region.trim().toLowerCase();
-      items = items.filter((r) => (r.region || '').toLowerCase() === regLower);
+      filtered = filtered.filter((p) => (p.serviceArea.region || '').toLowerCase() === regLower);
     }
     if (query?.district) {
       const distLower = query.district.trim().toLowerCase();
-      items = items.filter((r) => (r.district || '').toLowerCase() === distLower);
+      filtered = filtered.filter((p) => (p.serviceArea.district || '').toLowerCase() === distLower);
     }
 
-    items.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    filtered.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
 
-    const total = items.length;
+    const total = filtered.length;
     const limit = Math.min(Math.max(Number(query?.limit) || 50, 1), 100);
     const offset = Math.max(Number(query?.offset) || 0, 0);
 
-    const paginated = items
+    // Strictly build public API response exclusively from validated allowlisted public projections
+    const paginated = filtered
       .slice(offset, offset + limit)
-      .map((r) => toCompatibleProfessionalProfile(r));
+      .map((proj) => projectToPublicDirectoryApiResponse(proj));
 
     return {
       professionals: paginated,
@@ -1910,7 +3397,10 @@ export class DaktariRegistryBackendService {
       referenceTime?: FirestoreTimestampValue;
       policy?: ProfessionalEligibilityPolicy;
     }
-  ): ProfessionalProfile {
+  ): SafePublicDirectoryProfessional {
+    // Fail-closed readiness check: never serve stale memory during INITIALIZING / UNAVAILABLE / HYDRATION_FAILED
+    this.assertRegistryReadyForRead();
+
     if (!professionalId || !VALID_ID_REGEX.test(professionalId)) {
       throw new DaktariRegistryHttpError(400, 'INVALID_PROFESSIONAL_ID', 'professionalId si sahihi.');
     }
@@ -1924,27 +3414,383 @@ export class DaktariRegistryBackendService {
       );
     }
 
-    const evalResult = evaluateProfessionalPublicEligibility(record, options);
-    const requireAcceptedEvidence = options?.policy?.requireAcceptedEvidence !== false;
+    const effectivePolicy = this.getAuthoritativePolicy(options?.policy);
+    const requireAcceptedEvidence = effectivePolicy?.requireAcceptedEvidence !== false;
     const credCheck = requireAcceptedEvidence
       ? this.hasValidAcceptedCredentialEvidence(professionalId, record, {
-          policy: options?.policy
+          policy: effectivePolicy
         })
       : { valid: true, reasonCode: 'SKIPPED_BY_POLICY' };
 
-    if (!evalResult.eligible || !credCheck.valid) {
-      const combinedReasons = [...evalResult.reasons];
-      if (!credCheck.valid && !combinedReasons.includes('EVIDENCE_NOT_ACCEPTED')) {
-        combinedReasons.push('EVIDENCE_NOT_ACCEPTED');
-      }
+    const buildRes = buildAuthoritativePublicDirectoryProjection(record, {
+      hasAcceptedCredentialEvidence: credCheck.valid,
+      referenceTime: options?.referenceTime,
+      policy: effectivePolicy
+    });
+
+    if (!buildRes.eligible) {
       throw new DaktariRegistryHttpError(
         403,
         'PUBLIC_ACCESS_DENIED',
-        `Rekodi ya mtaalamu hairuhusiwi kusomwa hadharani (${combinedReasons.join(', ')}).`
+        `Rekodi ya mtaalamu hairuhusiwi kusomwa hadharani (${buildRes.reasons.join(', ')}).`
       );
     }
 
-    return toCompatibleProfessionalProfile(record);
+    return projectToPublicDirectoryApiResponse(buildRes.projection);
+  }
+
+  /**
+   * Step 3.4A Corrective — Authoritative Firestore-backed helper:
+   * Fetches all live `/verificationAuthorities` configurations from Firestore Admin adapter.
+   * Fails closed with HTTP 503 if Firestore cannot be queried.
+   */
+  private async readAuthoritativeAuthoritiesFromFirestore(
+    adapter: DurableDaktariRegistryPersistenceContract
+  ): Promise<VerificationAuthorityConfig[]> {
+    if (typeof adapter.listVerificationAuthoritiesPaginated !== 'function') {
+      throw new DaktariRegistryHttpError(
+        503,
+        'PERSISTENCE_UNAVAILABLE',
+        'Hifadhidata ya Firestore Admin haipatikani kwa kuthibitisha mamlaka za uhakiki.'
+      );
+    }
+
+    const authorities: VerificationAuthorityConfig[] = [];
+    let cursor: unknown = null;
+    for (let page = 0; page < 50; page++) {
+      const res = await adapter.listVerificationAuthoritiesPaginated({
+        pageSize: 200,
+        cursor
+      });
+      if (Array.isArray(res.items)) {
+        for (const item of res.items) {
+          if (item && typeof item === 'object' && typeof item.authorityId === 'string') {
+            authorities.push({
+              ...item,
+              applicableCategories: Array.isArray(item.applicableCategories)
+                ? [...item.applicableCategories]
+                : []
+            });
+          }
+        }
+      }
+      if (!res.hasMore || res.nextCursor === null || res.nextCursor === undefined) {
+        break;
+      }
+      cursor = res.nextCursor;
+    }
+    return authorities;
+  }
+
+  /**
+   * Step 3.4A Corrective — Authoritative Firestore-backed helper:
+   * Fetches all live `/professionals` documents from Firestore Admin adapter.
+   * NEVER reads `/publicDirectoryProfessionals` as source of truth.
+   */
+  private async readAuthoritativeProfessionalsFromFirestore(
+    adapter: DurableDaktariRegistryPersistenceContract
+  ): Promise<ProfessionalRegistryRecord[]> {
+    if (typeof adapter.listProfessionalsPaginated !== 'function') {
+      throw new DaktariRegistryHttpError(
+        503,
+        'PERSISTENCE_UNAVAILABLE',
+        'Hifadhidata ya Firestore Admin haipatikani kwa kuthibitisha rekodi za wataalamu.'
+      );
+    }
+
+    const records: ProfessionalRegistryRecord[] = [];
+    let cursor: unknown = null;
+    for (let page = 0; page < 200; page++) {
+      const res = await adapter.listProfessionalsPaginated({
+        pageSize: 200,
+        cursor
+      });
+      if (Array.isArray(res.items)) {
+        for (const raw of res.items) {
+          if (raw && typeof raw === 'object') {
+            records.push(mapLegacyRecordToRegistryRecord(raw));
+          }
+        }
+      }
+      if (!res.hasMore || res.nextCursor === null || res.nextCursor === undefined) {
+        break;
+      }
+      cursor = res.nextCursor;
+    }
+    return records;
+  }
+
+  /**
+   * Step 3.4A Corrective — Authoritative Server-Side Public Directory List
+   * Used by `GET /api/daktari/professionals`.
+   *
+   * Guarantees:
+   * 1. Fails closed with HTTP 503 (`PERSISTENCE_UNAVAILABLE`) if Firestore adapter is absent,
+   *    unready, or any authoritative Firestore read fails (never serves stale cached results).
+   * 2. Reads authoritative `/professionals`, `/verificationAuthorities`, and targeted
+   *    `/professionalCredentials/{id}` live from Firestore—never trusts stale
+   *    `/publicDirectoryProfessionals` projections or `directoryVisibility: PUBLIC_ELIGIBLE`.
+   * 3. Evaluates EVERY Option A rule in real time (VERIFIED, ACTIVE, ACCEPTED evidence,
+   *    ACTIVE category-compatible authority, unexpired verification, ACTIVE unexpired
+   *    subscription, and not DEMO/ARCHIVE/SUSPENDED/REJECTED/RESTRICTED).
+   * 4. Returns strictly allowlisted `SafePublicDirectoryProfessional` payloads with zero leaks.
+   */
+  public async listPublicEligibleProfessionalsAuthoritative(query?: {
+    category?: string;
+    region?: string;
+    district?: string;
+    referenceTime?: FirestoreTimestampValue;
+    policy?: ProfessionalEligibilityPolicy;
+    limit?: number;
+    offset?: number;
+  }): Promise<{
+    professionals: SafePublicDirectoryProfessional[];
+    total: number;
+    limit: number;
+    offset: number;
+  }> {
+    this.assertRegistryReadyForRead();
+
+    const adapter = this.persistenceAdapter;
+    if (!adapter || !isDurablePersistenceAdapter(adapter) || !adapter.isReady()) {
+      throw new DaktariRegistryHttpError(
+        503,
+        'PERSISTENCE_UNAVAILABLE',
+        'Hifadhidata ya Firestore Admin haipatikani kuthibitisha orodha ya wataalamu (PERSISTENCE_UNAVAILABLE).'
+      );
+    }
+
+    if (typeof adapter.getCredentialsByProfessionalId !== 'function') {
+      throw new DaktariRegistryHttpError(
+        503,
+        'PERSISTENCE_UNAVAILABLE',
+        'Hifadhidata ya Firestore Admin haina uwezo wa kuthibitisha vyeti vya wataalamu (PERSISTENCE_UNAVAILABLE).'
+      );
+    }
+
+    const referenceTime = query?.referenceTime ?? new Date();
+    let liveAuthorities: VerificationAuthorityConfig[];
+    let liveRecords: ProfessionalRegistryRecord[];
+
+    try {
+      [liveAuthorities, liveRecords] = await Promise.all([
+        this.readAuthoritativeAuthoritiesFromFirestore(adapter),
+        this.readAuthoritativeProfessionalsFromFirestore(adapter)
+      ]);
+    } catch (err: any) {
+      if (err instanceof DaktariRegistryHttpError) {
+        throw err;
+      }
+      this.markPersistenceUnavailable(
+        'AUTHORITATIVE_PUBLIC_READ_FAILED',
+        'Imeshindwa kuthibitisha hali halisi ya daftari kutoka Firestore; maombi yamekataliwa kwa usalama.'
+      );
+      throw new DaktariRegistryHttpError(
+        503,
+        'PERSISTENCE_UNAVAILABLE',
+        'Imeshindwa kuthibitisha orodha ya wataalamu kutoka Firestore kwa sasa (PERSISTENCE_UNAVAILABLE).'
+      );
+    }
+
+    const effectivePolicy: ProfessionalEligibilityPolicy = {
+      ...(query?.policy || {}),
+      authorities: query?.policy?.authorities ?? liveAuthorities
+    };
+    const requireAcceptedEvidence = effectivePolicy.requireAcceptedEvidence !== false;
+
+    const projections: PublicDirectoryProfessionalDocument[] = [];
+
+    for (const record of liveRecords) {
+      // Pre-filter with non-evidence Option A checks so we never bulk-read credentials for ineligible records
+      const preCheck = evaluateProfessionalPublicEligibility(record, {
+        referenceTime,
+        policy: {
+          ...effectivePolicy,
+          requireAcceptedEvidence: false
+        }
+      });
+      if (!preCheck.eligible) {
+        continue;
+      }
+
+      let hasAcceptedEvidence = true;
+      if (requireAcceptedEvidence) {
+        let liveCreds: PrivateProfessionalCredentialsRecord | null = null;
+        try {
+          liveCreds = await adapter.getCredentialsByProfessionalId(record.professionalId);
+        } catch {
+          this.markPersistenceUnavailable(
+            'AUTHORITATIVE_CREDENTIAL_VERIFY_FAILED',
+            'Imeshindwa kuthibitisha ushahidi wa vyeti kutoka Firestore; maombi yamekataliwa kwa usalama.'
+          );
+          throw new DaktariRegistryHttpError(
+            503,
+            'PERSISTENCE_UNAVAILABLE',
+            'Imeshindwa kuthibitisha ushahidi wa vyeti kutoka Firestore (PERSISTENCE_UNAVAILABLE).'
+          );
+        }
+        const credCheck = this.hasValidAcceptedCredentialEvidence(record.professionalId, record, {
+          policy: effectivePolicy,
+          overrideCredentials: liveCreds
+        });
+        hasAcceptedEvidence = credCheck.valid;
+      }
+
+      const buildRes = buildAuthoritativePublicDirectoryProjection(record, {
+        hasAcceptedCredentialEvidence: hasAcceptedEvidence,
+        referenceTime,
+        policy: effectivePolicy
+      });
+
+      if (buildRes.eligible) {
+        projections.push(buildRes.projection);
+      }
+    }
+
+    let filtered = projections;
+    if (query?.category) {
+      filtered = filtered.filter((p) => p.category === query.category);
+    }
+    if (query?.region) {
+      const regLower = query.region.trim().toLowerCase();
+      filtered = filtered.filter((p) => (p.serviceArea.region || '').toLowerCase() === regLower);
+    }
+    if (query?.district) {
+      const distLower = query.district.trim().toLowerCase();
+      filtered = filtered.filter((p) => (p.serviceArea.district || '').toLowerCase() === distLower);
+    }
+
+    filtered.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+
+    const total = filtered.length;
+    const limit = Math.min(Math.max(Number(query?.limit) || 50, 1), 100);
+    const offset = Math.max(Number(query?.offset) || 0, 0);
+
+    const paginated = filtered
+      .slice(offset, offset + limit)
+      .map((proj) => projectToPublicDirectoryApiResponse(proj));
+
+    return {
+      professionals: paginated,
+      total,
+      limit,
+      offset
+    };
+  }
+
+  /**
+   * Step 3.4A Corrective — Authoritative Server-Side Public Directory Single-Record Read
+   * Used by `GET /api/daktari/professionals/:professionalId`.
+   *
+   * Reads live `/professionals/{id}`, `/verificationAuthorities`, and `/professionalCredentials/{id}`
+   * from Firestore, evaluates all Option A rules in real time, ignores stale projections, and
+   * fails closed with HTTP 503 if Firestore is unavailable.
+   */
+  public async getPublicEligibleProfessionalByIdAuthoritative(
+    professionalId: string,
+    options?: {
+      referenceTime?: FirestoreTimestampValue;
+      policy?: ProfessionalEligibilityPolicy;
+    }
+  ): Promise<SafePublicDirectoryProfessional> {
+    this.assertRegistryReadyForRead();
+
+    if (!professionalId || !VALID_ID_REGEX.test(professionalId)) {
+      throw new DaktariRegistryHttpError(400, 'INVALID_PROFESSIONAL_ID', 'professionalId si sahihi.');
+    }
+
+    const adapter = this.persistenceAdapter;
+    if (
+      !adapter ||
+      !isDurablePersistenceAdapter(adapter) ||
+      !adapter.isReady() ||
+      typeof adapter.getProfessionalById !== 'function' ||
+      typeof adapter.getCredentialsByProfessionalId !== 'function'
+    ) {
+      throw new DaktariRegistryHttpError(
+        503,
+        'PERSISTENCE_UNAVAILABLE',
+        'Hifadhidata ya Firestore Admin haipatikani kuthibitisha mtaalamu (PERSISTENCE_UNAVAILABLE).'
+      );
+    }
+
+    const referenceTime = options?.referenceTime ?? new Date();
+    let rawRecord: ProfessionalRegistryRecord | null;
+    let liveAuthorities: VerificationAuthorityConfig[];
+
+    try {
+      [rawRecord, liveAuthorities] = await Promise.all([
+        adapter.getProfessionalById(professionalId),
+        this.readAuthoritativeAuthoritiesFromFirestore(adapter)
+      ]);
+    } catch (err: any) {
+      if (err instanceof DaktariRegistryHttpError) {
+        throw err;
+      }
+      this.markPersistenceUnavailable(
+        'AUTHORITATIVE_PUBLIC_READ_FAILED',
+        'Imeshindwa kuthibitisha wasifu wa mtaalamu kutoka Firestore; maombi yamekataliwa kwa usalama.'
+      );
+      throw new DaktariRegistryHttpError(
+        503,
+        'PERSISTENCE_UNAVAILABLE',
+        'Imeshindwa kuthibitisha wasifu wa mtaalamu kutoka Firestore (PERSISTENCE_UNAVAILABLE).'
+      );
+    }
+
+    if (!rawRecord) {
+      throw new DaktariRegistryHttpError(
+        404,
+        'PROFESSIONAL_NOT_FOUND',
+        `Rekodi ya mtaalamu "${professionalId}" haikupatikana.`
+      );
+    }
+
+    const liveRecord = mapLegacyRecordToRegistryRecord(rawRecord);
+    const effectivePolicy: ProfessionalEligibilityPolicy = {
+      ...(options?.policy || {}),
+      authorities: options?.policy?.authorities ?? liveAuthorities
+    };
+    const requireAcceptedEvidence = effectivePolicy.requireAcceptedEvidence !== false;
+
+    let hasAcceptedEvidence = true;
+    if (requireAcceptedEvidence) {
+      let liveCreds: PrivateProfessionalCredentialsRecord | null = null;
+      try {
+        liveCreds = await adapter.getCredentialsByProfessionalId(professionalId);
+      } catch {
+        this.markPersistenceUnavailable(
+          'AUTHORITATIVE_CREDENTIAL_VERIFY_FAILED',
+          'Imeshindwa kuthibitisha ushahidi wa vyeti kutoka Firestore; maombi yamekataliwa kwa usalama.'
+        );
+        throw new DaktariRegistryHttpError(
+          503,
+          'PERSISTENCE_UNAVAILABLE',
+          'Imeshindwa kuthibitisha ushahidi wa vyeti kutoka Firestore (PERSISTENCE_UNAVAILABLE).'
+        );
+      }
+      const credCheck = this.hasValidAcceptedCredentialEvidence(professionalId, liveRecord, {
+        policy: effectivePolicy,
+        overrideCredentials: liveCreds
+      });
+      hasAcceptedEvidence = credCheck.valid;
+    }
+
+    const buildRes = buildAuthoritativePublicDirectoryProjection(liveRecord, {
+      hasAcceptedCredentialEvidence: hasAcceptedEvidence,
+      referenceTime,
+      policy: effectivePolicy
+    });
+
+    if (!buildRes.eligible) {
+      throw new DaktariRegistryHttpError(
+        403,
+        'PUBLIC_ACCESS_DENIED',
+        `Rekodi ya mtaalamu hairuhusiwi kusomwa hadharani (${buildRes.reasons.join(', ')}).`
+      );
+    }
+
+    return projectToPublicDirectoryApiResponse(buildRes.projection);
   }
 
   // --------------------------------------------------------------------------
@@ -2048,6 +3894,37 @@ export class DaktariRegistryBackendService {
       updatedByAdminUid: cred?.updatedByAdminUid ?? null,
       updatedAt: cred?.updatedAt ?? null
     };
+  }
+
+  /**
+   * Async authoritative wrapper for admin evidence inspection that performs single-document
+   * on-demand credential loading from Firestore after cold start before returning metadata.
+   */
+  public async getCredentialEvidenceForAdminAuthoritative(
+    actorAdminUid: string,
+    professionalId: string
+  ): Promise<{
+    professionalId: string;
+    verificationEvidenceStatus: VerificationEvidenceStatus;
+    currentEvidenceId: string | null;
+    currentEvidence: ProfessionalCredentialEvidenceEntry | null;
+    evidenceEntries: ProfessionalCredentialEvidenceEntry[];
+    credentialsRecord: PrivateProfessionalCredentialsRecord | null;
+    updatedByAdminUid: string | null;
+    updatedAt: string | null;
+  }> {
+    this.assertRegistryReadyForRead();
+    if (!actorAdminUid || !VALID_ID_REGEX.test(actorAdminUid)) {
+      throw new DaktariRegistryHttpError(
+        401,
+        'ADMIN_AUTH_REQUIRED',
+        'Verified server-side actorAdminUid is required.'
+      );
+    }
+    // Validate professional exists first before fetching credentials
+    this.getProfessionalById(professionalId);
+    await this.ensurePrivateCredentialsLoaded(professionalId);
+    return this.getCredentialEvidenceForAdmin(actorAdminUid, professionalId);
   }
 
   /**
@@ -2231,7 +4108,11 @@ export class DaktariRegistryBackendService {
 
     if (
       !authority ||
-      !isAuthorityCompatibleWithCategory(authority, existing.professionalCategory)
+      !isAuthorityCompatibleWithCategory(
+        authority,
+        existing.professionalCategory,
+        this.getVerificationAuthorities()
+      )
     ) {
       throw new DaktariRegistryHttpError(
         400,
@@ -2309,7 +4190,9 @@ export class DaktariRegistryBackendService {
       reviewReason: null
     };
 
-    const existingCred = this.privateCredentials.get(professionalId);
+    const existingCred =
+      (await this.ensurePrivateCredentialsLoaded(professionalId)) ??
+      this.privateCredentials.get(professionalId);
     const priorEntries: ProfessionalCredentialEvidenceEntry[] = Array.isArray(
       existingCred?.evidenceEntries
     )
@@ -2472,7 +4355,9 @@ export class DaktariRegistryBackendService {
       );
     }
 
-    const cred = this.privateCredentials.get(professionalId);
+    const cred =
+      (await this.ensurePrivateCredentialsLoaded(professionalId)) ??
+      this.privateCredentials.get(professionalId);
     if (
       !cred ||
       typeof cred !== 'object' ||
@@ -2781,7 +4666,9 @@ export class DaktariRegistryBackendService {
       );
     }
 
-    const cred = this.privateCredentials.get(professionalId);
+    const cred =
+      (await this.ensurePrivateCredentialsLoaded(professionalId)) ??
+      this.privateCredentials.get(professionalId);
     if (
       !cred ||
       typeof cred !== 'object' ||
@@ -2988,7 +4875,9 @@ export class DaktariRegistryBackendService {
       );
     }
 
-    const cred = this.privateCredentials.get(professionalId);
+    const cred =
+      (await this.ensurePrivateCredentialsLoaded(professionalId)) ??
+      this.privateCredentials.get(professionalId);
     if (
       !cred ||
       typeof cred !== 'object' ||
@@ -3210,7 +5099,11 @@ export class DaktariRegistryBackendService {
 
     if (
       nextAuthority !== null &&
-      !isAuthorityCompatibleWithCategory(nextAuthority, nextCategory)
+      !isAuthorityCompatibleWithCategory(
+        nextAuthority,
+        nextCategory,
+        this.getVerificationAuthorities()
+      )
     ) {
       if (rawPatchCategory !== undefined && patch.verificationAuthority === undefined) {
         // Category changed without specifying a new authority; clear the old incompatible authority as part of the reset
@@ -3271,6 +5164,17 @@ export class DaktariRegistryBackendService {
 
     if (patch.whatsapp !== undefined && typeof patch.whatsapp === 'string') {
       recordChange('whatsapp', patch.whatsapp.trim());
+    }
+
+    if (patch.publicContactSharingApproved !== undefined) {
+      if (typeof patch.publicContactSharingApproved !== 'boolean') {
+        throw new DaktariRegistryHttpError(
+          400,
+          'INVALID_CONTACT_SHARING_FLAG',
+          'publicContactSharingApproved lazima iwe true au false.'
+        );
+      }
+      recordChange('publicContactSharingApproved', patch.publicContactSharingApproved);
     }
 
     if (patch.bio !== undefined && typeof patch.bio === 'string') {
@@ -3340,10 +5244,8 @@ export class DaktariRegistryBackendService {
       }
     }
 
-    if (patch.userId !== undefined) {
-      const validatedUserId = this.validateOptionalUserIdLink(patch.userId, professionalId);
-      recordChange('userId', validatedUserId);
-    }
+    // Phase 1D Step 2: `userId` and account-linking fields are strictly rejected
+    // by the mass-assignment guard above and can never be modified via generic PATCH.
 
     if (changedFields.length === 0) {
       throw new DaktariRegistryHttpError(
@@ -3378,7 +5280,9 @@ export class DaktariRegistryBackendService {
     let auditEvidenceId: string | null | undefined = undefined;
 
     if (changedProtectedFields.length > 0) {
-      const existingCred = this.privateCredentials.get(professionalId);
+      const existingCred =
+        (await this.ensurePrivateCredentialsLoaded(professionalId)) ??
+        this.privateCredentials.get(professionalId);
 
       if (existing.verificationStatus === 'VERIFIED' || existing.verificationEvidenceStatus === 'ACCEPTED') {
         if (existingCred && Array.isArray(existingCred.evidenceEntries)) {
@@ -3516,12 +5420,16 @@ export class DaktariRegistryBackendService {
         ? input.verificationAuthority.trim()
         : existing.verificationAuthority;
 
+    const effectivePolicy = this.getAuthoritativePolicy(input.policy);
+    const effectiveAuthorities =
+      effectivePolicy?.authorities ?? this.getVerificationAuthorities();
+
     if (
       !authority ||
       !isAuthorityCompatibleWithCategory(
         authority,
         existing.professionalCategory,
-        input.policy?.authorities ?? DEFAULT_VERIFICATION_AUTHORITY_CONFIGS
+        effectiveAuthorities
       )
     ) {
       throw new DaktariRegistryHttpError(
@@ -3561,7 +5469,7 @@ export class DaktariRegistryBackendService {
     const expiryRequired = isVerificationExpiryRequiredByPolicy({
       category: existing.professionalCategory,
       authorityId: authority,
-      policy: input.policy
+      policy: effectivePolicy
     });
 
     let normalizedExpiryIso: string | null = null;
@@ -3643,10 +5551,11 @@ export class DaktariRegistryBackendService {
       verificationExpiryTimeMs: normalizedExpiryMs
     };
 
+    await this.ensurePrivateCredentialsLoaded(professionalId);
     const evidenceIntegrity = this.hasValidAcceptedCredentialEvidence(
       professionalId,
       candidateForEvidenceCheck,
-      { policy: input.policy }
+      { policy: effectivePolicy }
     );
     if (!evidenceIntegrity.valid) {
       if (
@@ -3814,7 +5723,9 @@ export class DaktariRegistryBackendService {
     const nextRegStatus: RegistryRegistrationStatus =
       existing.registrationStatus === 'ACTIVE' ? 'INACTIVE' : existing.registrationStatus;
 
-    const existingCred = this.privateCredentials.get(professionalId);
+    const existingCred =
+      (await this.ensurePrivateCredentialsLoaded(professionalId)) ??
+      this.privateCredentials.get(professionalId);
     let nextCredentials: PrivateProfessionalCredentialsRecord | undefined;
     if (existingCred && Array.isArray(existingCred.evidenceEntries)) {
       nextCredentials = {
@@ -3976,12 +5887,16 @@ export class DaktariRegistryBackendService {
       );
     }
 
+    const effectivePolicy = this.getAuthoritativePolicy(input.policy);
+    const effectiveAuthorities =
+      effectivePolicy?.authorities ?? this.getVerificationAuthorities();
+
     if (
       !existing.verificationAuthority ||
       !isAuthorityCompatibleWithCategory(
         existing.verificationAuthority,
         existing.professionalCategory,
-        input.policy?.authorities ?? DEFAULT_VERIFICATION_AUTHORITY_CONFIGS
+        effectiveAuthorities
       )
     ) {
       throw new DaktariRegistryHttpError(
@@ -4012,7 +5927,7 @@ export class DaktariRegistryBackendService {
     const expiryRequired = isVerificationExpiryRequiredByPolicy({
       category: existing.professionalCategory,
       authorityId: existing.verificationAuthority,
-      policy: input.policy
+      policy: effectivePolicy
     });
 
     let nextExpiryIso: string | null = null;
@@ -4083,10 +5998,11 @@ export class DaktariRegistryBackendService {
       verificationExpiryTimeMs: nextExpiryMs
     };
 
+    await this.ensurePrivateCredentialsLoaded(professionalId);
     const evidenceIntegrity = this.hasValidAcceptedCredentialEvidence(
       professionalId,
       candidateForReinstate,
-      { policy: input.policy }
+      { policy: effectivePolicy }
     );
     if (!evidenceIntegrity.valid) {
       if (

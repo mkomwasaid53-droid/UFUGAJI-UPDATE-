@@ -22,7 +22,8 @@ import {
   ChevronDown,
   Info,
   Shield,
-  ArrowRight
+  ArrowRight,
+  Link2
 } from 'lucide-react';
 import { ProfessionalProfile, DoctorFilterOptions } from '../types/daktari';
 import { daktariService } from '../services/daktariService';
@@ -106,9 +107,9 @@ export const Daktari: React.FC = () => {
       const result = await daktariService.getDoctors(filterOptions);
       setDoctors(result);
 
-      // Also check if current user has a professional profile
+      // Also check if current user has an own onboarding professional profile draft
       if (currentUser) {
-        const userProf = await daktariService.getDoctorById(currentUser.uid);
+        const userProf = await daktariService.getOwnProfessionalProfile(currentUser.uid);
         setUserDoctorProfile(userProf);
       }
     } catch (err) {
@@ -176,6 +177,19 @@ export const Daktari: React.FC = () => {
             >
               <Shield className="w-3.5 h-3.5 text-amber-400" />
               <span>Paneli ya Uhakiki</span>
+            </button>
+          )}
+
+          {/* Link Account shortcut for authenticated professionals */}
+          {currentUser && (
+            <button
+              id="daktari-link-account-cta-btn"
+              type="button"
+              onClick={() => navigate('/profile#daktari-account-link')}
+              className="px-3 py-1.5 rounded-xl bg-white hover:bg-stone-50 border border-stone-300 text-stone-800 text-xs font-semibold flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer min-h-[36px]"
+            >
+              <Link2 className="w-3.5 h-3.5 text-emerald-700" />
+              <span>Unganisha Akaunti ya Kitaalamu</span>
             </button>
           )}
 

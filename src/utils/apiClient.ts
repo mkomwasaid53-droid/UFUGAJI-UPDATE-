@@ -101,17 +101,32 @@ export async function apiFetch<T = any>(
   try {
     res = await fetch(fullUrl, { ...options, headers });
   } catch (networkErr: any) {
-    console.error(`[apiFetch Network Error] ${fullUrl}:`, networkErr);
-    throw new Error(
+    if (networkErr?.name === 'AbortError' || options.signal?.aborted) {
+      throw networkErr;
+    }
+    console.error(`[apiFetch Network Error] ${fullUrl}:`, networkErr?.message || 'Network error');
+    const err: any = new Error(
       `Imeshindikana kuunganishwa na seva (${networkErr?.message || 'Hitilafu ya mtandao'}). Tafadhali angalia mtandao wako.`
     );
+    err.status = 503;
+    err.statusCode = 503;
+    err.code = 'NETWORK_ERROR';
+    err.errorCode = 'NETWORK_ERROR';
+    throw err;
   }
 
   const parsed = await parseApiResponse<T>(res);
   if (!parsed.ok) {
+    const errPayload = parsed.data as Record<string, any> | undefined;
     const customErr = new Error(parsed.error || `Hitilafu ya seva (HTTP ${parsed.status})`);
     (customErr as any).status = parsed.status;
     (customErr as any).statusCode = parsed.status;
+    (customErr as any).code = errPayload?.errorCode || parsed.code || null;
+    (customErr as any).errorCode = errPayload?.errorCode || parsed.code || null;
+    (customErr as any).retryAfterSeconds =
+      typeof errPayload?.retryAfterSeconds === 'number'
+        ? errPayload.retryAfterSeconds
+        : null;
     (customErr as any).data = parsed.data;
     throw customErr;
   }

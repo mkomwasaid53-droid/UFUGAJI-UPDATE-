@@ -390,15 +390,16 @@ async function runPhase1BTests(): Promise<void> {
       bio: 'Daktari wa mifugo aliyethibitishwa.',
       verificationAuthority: 'STATUTORY_VETERINARY_COUNCIL',
       authorityRegistrationNumber: 'VCT-2026-881',
-      userId: 'vet_user_01'
+      userId: null
     }
   );
 
   assert(
     createdVet.record.professionalId.startsWith('prof_') &&
       createdVet.record.professionalId !== 'vet_user_01' &&
-      createdVet.record.userId === 'vet_user_01',
-    'Test 2.1: Server generates independent professionalId distinct from optional linked userId'
+      createdVet.record.userId === null &&
+      createdVet.record.accountLinkStatus === 'UNLINKED',
+    'Test 2.1: Server generates independent professionalId starting unlinked (Phase 1D Step 2)'
   );
 
   assert(
@@ -448,26 +449,26 @@ async function runPhase1BTests(): Promise<void> {
     'Test 2.4: Client-supplied verifiedByAdminUid/verifiedAt/professionalId on create is rejected with HTTP 400'
   );
 
-  // 2.5 Reject duplicate userId link
-  const duplicateUserErr = await expectHttpError(
+  // 2.5 Reject direct userId assignment on generic create (Phase 1D Step 2 hardening)
+  const directUserLinkErr = await expectHttpError(
     () =>
       daktariRegistryBackendService.createProfessional('admin_server_01', {
-        fullName: 'Dkt. Duplicate Link',
+        fullName: 'Dkt. Direct Link Blocked',
         professionalCategory: 'ANIMAL_HEALTH_PARAPROFESSIONAL',
         region: 'Dodoma',
         district: 'Dodoma Mjini',
         phone: '+255713000333',
         userId: 'vet_user_01'
       }),
-    409,
-    'DUPLICATE_USER_LINK'
+    400,
+    'ACCOUNT_LINK_FIELD_FORBIDDEN'
   );
   assert(
-    duplicateUserErr.matched,
-    'Test 2.5: Duplicate userId link is rejected with HTTP 409 (DUPLICATE_USER_LINK)'
+    directUserLinkErr.matched,
+    'Test 2.5: Direct userId assignment on generic create is rejected with HTTP 400 (ACCOUNT_LINK_FIELD_FORBIDDEN)'
   );
 
-  // 2.6 Reject non-existent or disabled userId link
+  // 2.6 Reject non-existent or arbitrary userId assignment on generic create
   const missingUserErr = await expectHttpError(
     () =>
       daktariRegistryBackendService.createProfessional('admin_server_01', {
@@ -479,11 +480,11 @@ async function runPhase1BTests(): Promise<void> {
         userId: 'non_existent_uid_999'
       }),
     400,
-    'USER_ACCOUNT_NOT_FOUND'
+    'ACCOUNT_LINK_FIELD_FORBIDDEN'
   );
   assert(
     missingUserErr.matched,
-    'Test 2.6: Linking a non-existent userId is rejected with HTTP 400 (USER_ACCOUNT_NOT_FOUND)'
+    'Test 2.6: Arbitrary userId assignment on generic create is rejected with HTTP 400 (ACCOUNT_LINK_FIELD_FORBIDDEN)'
   );
 
   // 2.7 Reject incompatible category and authority on create
@@ -954,29 +955,21 @@ async function runPhase1BTests(): Promise<void> {
     'utf-8'
   );
 
-  // 6.1 Verify /professionals/{professionalId} blocks direct client writes, removes unrestricted read, removes fail-open authority check, and enforces single canonical expiry field
+  // 6.1 Verify /professionals/{professionalId} and /publicDirectoryProfessionals/{professionalId} are strictly server-only (Step 3.4A Corrective)
   const professionalsMatchBlock = firestoreRulesContent.match(
-    /match\s+\/professionals\/\{professionalId\}\s*\{[\s\S]*?allow\s+create,\s*update,\s*delete:\s*if\s+false;\s*\}/
+    /match\s+\/professionals\/\{professionalId\}\s*\{[\s\S]*?\}/
+  );
+  const publicDirMatchBlock = firestoreRulesContent.match(
+    /match\s+\/publicDirectoryProfessionals\/\{professionalId\}\s*\{[\s\S]*?allow\s+create,\s*update,\s*delete:\s*if\s+false;\s*\}/
   );
   assert(
     Boolean(professionalsMatchBlock) &&
+      professionalsMatchBlock![0].includes('allow read, write: if false;') &&
       !professionalsMatchBlock![0].includes('allow read: if true;') &&
-      !professionalsMatchBlock![0].includes("== 'verified'") &&
-      !professionalsMatchBlock![0].includes("== 'active'") &&
-      !professionalsMatchBlock![0].includes('!exists(/databases/$(database)/documents/verificationAuthorities/') &&
-      !professionalsMatchBlock![0].includes("resource.data.get('authorityStatus', 'ACTIVE')") &&
-      professionalsMatchBlock![0].includes("'authorityStatus' in resource.data &&") &&
-      professionalsMatchBlock![0].includes("resource.data.authorityStatus == 'ACTIVE'") &&
-      professionalsMatchBlock![0].includes('exists(/databases/$(database)/documents/verificationAuthorities/$(resource.data.verificationAuthority))') &&
-      professionalsMatchBlock![0].includes("get(/databases/$(database)/documents/verificationAuthorities/$(resource.data.verificationAuthority)).data.get('status', '') == 'ACTIVE'") &&
-      professionalsMatchBlock![0].includes("resource.data.get('verificationStatus', '') == 'VERIFIED'") &&
-      professionalsMatchBlock![0].includes("resource.data.get('registrationStatus', '') == 'ACTIVE'") &&
-      professionalsMatchBlock![0].includes("resource.data.get('recordClassification', '') == 'STANDARD_REGISTRY'") &&
-      professionalsMatchBlock![0].includes("'verificationExpiryDate' in resource.data &&") &&
-      professionalsMatchBlock![0].includes('resource.data.verificationExpiryDate is timestamp &&') &&
-      professionalsMatchBlock![0].includes('resource.data.verificationExpiryDate > request.time') &&
-      professionalsMatchBlock![0].includes('resource.data.verificationExpiryTimeMs == resource.data.verificationExpiryDate.toMillis()'),
-    'Test 6.1 (firestore.rules): /professionals/{professionalId} enforces fail-closed existing ACTIVE authority, mandatory authorityStatus == ACTIVE, and canonical verificationExpiryDate timestamp without fail-open fallbacks'
+      Boolean(publicDirMatchBlock) &&
+      publicDirMatchBlock![0].includes('allow read: if false;') &&
+      publicDirMatchBlock![0].includes('allow create, update, delete: if false;'),
+    'Test 6.1 (firestore.rules): /professionals/{professionalId} and /publicDirectoryProfessionals/{professionalId} are strictly server-only (deny all direct client read/write)'
   );
 
   // 6.2 Verify /users/{userId}/professionalProfile/profile prevents self-verification and active registration
@@ -1002,19 +995,25 @@ async function runPhase1BTests(): Promise<void> {
     'Test 6.3 (firestore.rules): Private credentials deny anonymous/public access and block governance field tampering'
   );
 
-  // 6.4 Verify /professionalCredentials/{professionalId} and /professionalRegistryAudits/{auditEventId}
+  // 6.4 Verify /professionalCredentials/{professionalId} and /professionalUniqueRegistryKeys/{keyHash} are strictly server-only and /professionalRegistryAudits/{auditEventId} is admin-read / server-write only
   const regAuditsBlock = firestoreRulesContent.match(
     /match\s+\/professionalRegistryAudits\/\{auditEventId\}\s*\{[\s\S]*?allow\s+create,\s*update,\s*delete:\s*if\s+false;\s*\}/
   );
   const regCredsBlock = firestoreRulesContent.match(
-    /match\s+\/professionalCredentials\/\{professionalId\}\s*\{[\s\S]*?allow\s+create,\s*update,\s*delete:\s*if\s+false;\s*\}/
+    /match\s+\/professionalCredentials\/\{professionalId\}\s*\{[\s\S]*?\}/
+  );
+  const regUniqueKeysBlock = firestoreRulesContent.match(
+    /match\s+\/professionalUniqueRegistryKeys\/\{keyHash\}\s*\{[\s\S]*?\}/
   );
   assert(
     Boolean(regAuditsBlock) &&
-      regAuditsBlock![0].includes('allow read: if isAdmin();') &&
+      regAuditsBlock![0].includes('allow get: if isValidDaktariDocId(auditEventId) && isAdmin();') &&
+      regAuditsBlock![0].includes('allow list: if isAdmin();') &&
       Boolean(regCredsBlock) &&
-      regCredsBlock![0].includes('allow read: if isAdmin();'),
-    'Test 6.4 (firestore.rules): /professionalRegistryAudits and /professionalCredentials restrict reads to isAdmin() and deny all client writes/updates/deletes'
+      regCredsBlock![0].includes('allow read, write: if false;') &&
+      Boolean(regUniqueKeysBlock) &&
+      regUniqueKeysBlock![0].includes('allow read, write: if false;'),
+    'Test 6.4 (firestore.rules): /professionalCredentials and /professionalUniqueRegistryKeys are strictly server-only; /professionalRegistryAudits restricts get/list to isAdmin() and denies all client writes'
   );
 
   // 6.5 Verify storage.rules blocks public access to verification evidence & private credentials

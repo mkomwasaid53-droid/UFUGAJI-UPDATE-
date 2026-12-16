@@ -29,6 +29,7 @@ import {
 import { UserRole } from '../types';
 import { SellerProfileModal } from '../components/marketplace/SellerProfileModal';
 import { SellerProfile } from '../types/marketplace';
+import { UserAccountLinkSection } from '../components/daktari/UserAccountLinkSection';
 
 export const Profile: React.FC = () => {
   const {
@@ -89,6 +90,16 @@ export const Profile: React.FC = () => {
       );
     }
   }, [userProfile, currentUser]);
+
+  // Smoothly scroll to the Daktari Account Linking section when navigated via #daktari-account-link
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.location.hash === '#daktari-account-link') {
+      const target = document.getElementById('daktari-account-link');
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }
+  }, []);
 
   const handleLogout = async () => {
     try {
@@ -754,6 +765,9 @@ export const Profile: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Daktari Mtaani Kwako — Professional Account Linking Section */}
+      <UserAccountLinkSection />
 
       {/* Admin Panel Quick Link if Admin */}
       {isAdmin && (
