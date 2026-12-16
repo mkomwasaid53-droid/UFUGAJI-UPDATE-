@@ -163,6 +163,7 @@ export function createPlatformAdminGovernanceRouter(
       authenticated: true,
       uid: result.uid,
       email: result.email,
+      emailVerified: result.emailVerified === true,
       isAdmin: result.isAdmin,
       isSuperAdmin: result.isSuperAdmin,
       adminLevel: result.adminLevel,

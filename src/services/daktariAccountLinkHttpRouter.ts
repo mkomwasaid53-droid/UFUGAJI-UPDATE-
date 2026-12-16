@@ -349,10 +349,29 @@ export function createDaktariAccountLinkRouter(
       });
     }
 
+    if (authResult.emailVerified !== true) {
+      logDaktariSecurityEvent({
+        requestId,
+        action: `${req.method} ${req.originalUrl}`,
+        outcome: 'DENIED_403',
+        reasonCode: 'EMAIL_VERIFICATION_REQUIRED',
+        safeSummary: 'Authenticated user with unverified email denied account-linking access.'
+      });
+      return res.status(403).json({
+        ok: false,
+        httpStatus: 403,
+        errorCode: 'EMAIL_VERIFICATION_REQUIRED',
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        error:
+          'Tafadhali thibitisha barua pepe yako kwanza kabla ya kuunganisha au kusimamia wasifu wa kitaalamu.',
+        requestId
+      });
+    }
+
     res.locals.daktariAuthenticatedUser = {
       uid: authResult.uid,
       email: authResult.email ?? null,
-      emailVerified: authResult.emailVerified === true,
+      emailVerified: true,
       role: authResult.role || 'farmer',
       authTimeSeconds:
         typeof authResult.authTimeSeconds === 'number' ? authResult.authTimeSeconds : null

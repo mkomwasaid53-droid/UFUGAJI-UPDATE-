@@ -8,6 +8,7 @@ import { AdminRoute } from './components/AdminRoute';
 import { Home } from './pages/Home';
 import { Login } from './pages/Login';
 import { Signup } from './pages/Signup';
+import { VerifyEmail } from './pages/VerifyEmail';
 import { Profile } from './pages/Profile';
 import { MyAssistant } from './pages/MyAssistant';
 import { AiAssistant } from './pages/AiAssistant';
@@ -108,31 +109,10 @@ export default function App() {
               }
             />
 
-            {/* Daktari / Ushauri wa Daktari (Protected) */}
-            <Route
-              path="/daktari"
-              element={
-                <ProtectedRoute>
-                  <Daktari />
-                </ProtectedRoute>
-              }
-            />
-            <Route
-              path="/daktari-mtaani-kwako"
-              element={
-                <ProtectedRoute>
-                  <Daktari />
-                </ProtectedRoute>
-              }
-            />
-            <Route
-              path="/madaktari"
-              element={
-                <ProtectedRoute>
-                  <Daktari />
-                </ProtectedRoute>
-              }
-            />
+            {/* Daktari / Ushauri wa Daktari — Public directory browsing allowed without login/verification */}
+            <Route path="/daktari" element={<Daktari />} />
+            <Route path="/daktari-mtaani-kwako" element={<Daktari />} />
+            <Route path="/madaktari" element={<Daktari />} />
 
             {/* Market / Gulio */}
             <Route
@@ -212,9 +192,10 @@ export default function App() {
               }
             />
 
-            {/* Public Authentication Routes */}
+            {/* Public Authentication & Email Verification Routes */}
             <Route path="/login" element={<Login />} />
             <Route path="/signup" element={<Signup />} />
+            <Route path="/verify-email" element={<VerifyEmail />} />
 
             {/* Fallback redirect */}
             <Route path="*" element={<Navigate to="/" replace />} />

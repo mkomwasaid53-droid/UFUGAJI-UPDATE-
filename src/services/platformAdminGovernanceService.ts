@@ -76,6 +76,7 @@ export interface FirebaseAuthUserLookupResult {
   email: string | null;
   displayName: string | null;
   disabled: boolean;
+  emailVerified: boolean;
 }
 
 export type TargetFirebaseUserLookupFn = (
@@ -1035,7 +1036,8 @@ export class PlatformAdminGovernanceService {
             uid: userRecord.uid,
             email: userRecord.email ?? null,
             displayName: userRecord.displayName ?? null,
-            disabled: Boolean(userRecord.disabled)
+            disabled: Boolean(userRecord.disabled),
+            emailVerified: Boolean(userRecord.emailVerified)
           }
         };
       } catch (err: any) {
@@ -1119,6 +1121,13 @@ export class PlatformAdminGovernanceService {
           409,
           'TARGET_FIREBASE_USER_DISABLED',
           'Haiwezekani kumpa mamlaka mtumiaji ambaye akaunti yake ya Firebase Auth imezimwa.'
+        );
+      }
+      if (authLookup.user.emailVerified !== true) {
+        throw new PlatformAdminGovernanceError(
+          403,
+          'EMAIL_VERIFICATION_REQUIRED',
+          'Haiwezekani kumpa mamlaka ya msimamizi mtumiaji ambaye hajathibitisha barua pepe yake kwenye Firebase Authentication.'
         );
       }
     }

@@ -26,7 +26,14 @@ export interface LoginRouteState {
   requireFirebaseAuth?: boolean;
 }
 
-const DISALLOWED_AUTH_LOOP_PREFIXES = ['/login', '/signup'];
+export interface VerifyEmailRouteState {
+  from?: LocationLike | string;
+  returnTo?: string;
+  verificationSent?: boolean;
+  verificationSendError?: string | null;
+}
+
+const DISALLOWED_AUTH_LOOP_PREFIXES = ['/login', '/signup', '/verify-email'];
 
 /**
  * Validates that a candidate redirect path is a strictly safe internal application path.
@@ -193,6 +200,54 @@ export function buildFirebaseLoginTarget(
       returnTo: safeReturnTo,
       reason,
       requireFirebaseAuth: true
+    }
+  };
+}
+
+/**
+ * Builds the `/verify-email` navigation target preserving the validated internal
+ * destination across both client navigation and browser refreshes without loops.
+ */
+export function buildVerifyEmailTarget(
+  currentLocation?: LocationLike | string | null,
+  options?: {
+    verificationSent?: boolean;
+    verificationSendError?: string | null;
+  }
+): {
+  to: string;
+  state: VerifyEmailRouteState;
+} {
+  let rawCandidate = '/';
+  if (typeof currentLocation === 'string') {
+    rawCandidate = currentLocation;
+  } else if (currentLocation && typeof currentLocation.pathname === 'string') {
+    rawCandidate = `${currentLocation.pathname || '/'}${currentLocation.search || ''}${
+      currentLocation.hash || ''
+    }`;
+  }
+
+  const safeReturnTo = sanitizeInternalReturnTo(rawCandidate, '/');
+  const params = new URLSearchParams();
+  if (safeReturnTo !== '/') {
+    params.set('returnTo', safeReturnTo);
+  }
+  const query = params.toString();
+
+  return {
+    to: query ? `/verify-email?${query}` : '/verify-email',
+    state: {
+      returnTo: safeReturnTo,
+      from:
+        currentLocation && typeof currentLocation === 'object'
+          ? {
+              pathname: currentLocation.pathname || '/',
+              search: currentLocation.search || '',
+              hash: currentLocation.hash || ''
+            }
+          : safeReturnTo,
+      verificationSent: options?.verificationSent,
+      verificationSendError: options?.verificationSendError ?? null
     }
   };
 }

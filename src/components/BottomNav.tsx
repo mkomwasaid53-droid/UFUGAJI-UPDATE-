@@ -55,7 +55,10 @@ export const BottomNav: React.FC = () => {
   }, [currentUser?.uid, isAdmin]);
 
   // Hide bottom nav on specific auth pages if desired, or keep everywhere for consistent mobile feel
-  const isAuthPage = location.pathname === '/login' || location.pathname === '/signup';
+  const isAuthPage =
+    location.pathname === '/login' ||
+    location.pathname === '/signup' ||
+    location.pathname === '/verify-email';
   if (isAuthPage) return null;
 
   const navItems = [

@@ -1,11 +1,19 @@
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { Sprout, Mail, Lock, User, Phone, MapPin, Wheat, UserPlus, AlertCircle, Loader2, Eye, EyeOff } from 'lucide-react';
+import { buildVerifyEmailTarget, resolveSafeReturnTo } from '../utils/authRedirectUtils';
 
 export const Signup: React.FC = () => {
-  const { signup, currentUser } = useAuth();
+  const { signup, hasFirebaseSession, emailVerified, firebaseAuthReady, loading } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+
+  const safeReturnTo = resolveSafeReturnTo({
+    search: location.search,
+    state: location.state,
+    fallback: '/'
+  });
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -20,12 +28,18 @@ export const Signup: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // If already logged in, redirect
+  // If already logged in with a genuine Firebase session, route cleanly without bounce
   React.useEffect(() => {
-    if (currentUser) {
-      navigate('/', { replace: true });
+    if (loading || !firebaseAuthReady || isSubmitting) return;
+    if (hasFirebaseSession) {
+      if (emailVerified) {
+        navigate(safeReturnTo, { replace: true });
+      } else {
+        const verifyTarget = buildVerifyEmailTarget(safeReturnTo);
+        navigate(verifyTarget.to, { state: verifyTarget.state, replace: true });
+      }
     }
-  }, [currentUser, navigate]);
+  }, [loading, firebaseAuthReady, isSubmitting, hasFirebaseSession, emailVerified, safeReturnTo, navigate]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -66,14 +80,15 @@ export const Signup: React.FC = () => {
       const selectedMain = [farmingType];
       const selectedTypes = defaultTypesMap[farmingType] || ['Kuku wa Kienyeji'];
 
-      await signup(
+      const signupResult = await signup(
         email.trim(),
         password,
         name.trim(),
         phone.trim(),
         region.trim(),
         selectedMain,
-        selectedTypes
+        selectedTypes,
+        { returnTo: safeReturnTo }
       );
 
       // Handle remember me preference
@@ -89,7 +104,11 @@ export const Signup: React.FC = () => {
         } catch {}
       }
 
-      navigate('/', { replace: true });
+      const verifyTarget = buildVerifyEmailTarget(safeReturnTo, {
+        verificationSent: signupResult.verificationEmailSent,
+        verificationSendError: signupResult.verificationError
+      });
+      navigate(verifyTarget.to, { state: verifyTarget.state, replace: true });
     } catch (err: any) {
       console.error('Hitilafu ya usajili:', err);
       let swahiliMessage = 'Imeshindikana kusajili akaunti. Tafadhali jaribu tena.';

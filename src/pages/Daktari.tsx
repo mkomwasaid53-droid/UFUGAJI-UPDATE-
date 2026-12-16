@@ -37,7 +37,7 @@ import {
 } from '../data/daktariData';
 
 export const Daktari: React.FC = () => {
-  const { currentUser, role } = useAuth();
+  const { currentUser, isAdmin, hasFirebaseSession, emailVerified } = useAuth();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -107,8 +107,8 @@ export const Daktari: React.FC = () => {
       const result = await daktariService.getDoctors(filterOptions);
       setDoctors(result);
 
-      // Also check if current user has an own onboarding professional profile draft
-      if (currentUser) {
+      // Also check if current verified user has an own onboarding professional profile draft
+      if (currentUser && hasFirebaseSession && emailVerified) {
         const userProf = await daktariService.getOwnProfessionalProfile(currentUser.uid);
         setUserDoctorProfile(userProf);
       }
@@ -152,9 +152,8 @@ export const Daktari: React.FC = () => {
     return count;
   }, [selectedRegion, selectedDistrict, selectedSpecialty, selectedService, emergencyOnly, verifiedOnly, searchQuery]);
 
-  const isAdmin =
-    role === 'admin' ||
-    (currentUser && currentUser.email === 'mkomwasaid53@gmail.com');
+  // Admin and account-linking CTAs require genuine, email-verified Firebase Auth session
+  const canShowVerifiedUserActions = Boolean(currentUser && hasFirebaseSession && emailVerified);
 
   return (
     <div className="max-w-5xl mx-auto space-y-5 pb-16 px-1 sm:px-2">
@@ -180,8 +179,8 @@ export const Daktari: React.FC = () => {
             </button>
           )}
 
-          {/* Link Account shortcut for authenticated professionals */}
-          {currentUser && (
+          {/* Link Account shortcut for verified authenticated professionals */}
+          {canShowVerifiedUserActions && (
             <button
               id="daktari-link-account-cta-btn"
               type="button"

@@ -68,6 +68,7 @@ export interface PlatformAdminMeResponse {
   authenticated: true;
   uid: string;
   email: string | null;
+  emailVerified: boolean;
   isAdmin: boolean;
   isSuperAdmin: boolean;
   adminLevel: PlatformAdminLevel | null;

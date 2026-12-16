@@ -377,6 +377,18 @@ export function classifyAccountLinkApiError(err: unknown): DaktariAccountLinkErr
     };
   }
 
+  if (errorCode === 'EMAIL_VERIFICATION_REQUIRED') {
+    return {
+      kind: 'PERMISSION_DENIED',
+      httpStatus: 403,
+      errorCode: 'EMAIL_VERIFICATION_REQUIRED',
+      message:
+        rawMessage ||
+        'Barua pepe yako haijathibitishwa bado. Tafadhali thibitisha barua pepe yako kwanza kabla ya kuendelea.',
+      retryAfterSeconds: null
+    };
+  }
+
   if (errorCode === 'RECENT_AUTHENTICATION_REQUIRED') {
     return {
       kind: 'RECENT_AUTH_REQUIRED',

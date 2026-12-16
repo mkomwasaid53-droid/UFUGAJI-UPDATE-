@@ -13,23 +13,27 @@ import {
   ShieldCheck
 } from 'lucide-react';
 import {
+  buildVerifyEmailTarget,
   resolveLoginReason,
   resolveSafeReturnTo,
   shouldLoginPageAutoRedirect
 } from '../utils/authRedirectUtils';
+import type { LoginResult } from '../context/AuthContext';
 
 export interface LoginViewProps {
-  login: (email: string, password: string) => Promise<void>;
+  login: (email: string, password: string) => Promise<LoginResult | void>;
   loading: boolean;
   firebaseAuthReady: boolean;
   hasFirebaseSession: boolean;
+  emailVerified?: boolean;
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({
   login,
   loading,
   firebaseAuthReady,
-  hasFirebaseSession
+  hasFirebaseSession,
+  emailVerified = true
 }) => {
   const navigate = useNavigate();
   const location = useLocation();
@@ -76,12 +80,18 @@ export const LoginView: React.FC<LoginViewProps> = ({
         isSubmitting
       })
     ) {
-      navigate(safeReturnTo, { replace: true });
+      if (emailVerified === false) {
+        const verifyTarget = buildVerifyEmailTarget(safeReturnTo);
+        navigate(verifyTarget.to, { state: verifyTarget.state, replace: true });
+      } else {
+        navigate(safeReturnTo, { replace: true });
+      }
     }
   }, [
     loading,
     firebaseAuthReady,
     hasFirebaseSession,
+    emailVerified,
     loginReason,
     isSubmitting,
     safeReturnTo,
@@ -99,7 +109,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
     setIsSubmitting(true);
     try {
-      await login(email.trim(), password);
+      const loginResult = await login(email.trim(), password);
 
       if (rememberMe) {
         try {
@@ -113,7 +123,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
         } catch {}
       }
 
-      navigate(safeReturnTo, { replace: true });
+      if (loginResult && loginResult.emailVerified === false) {
+        const verifyTarget = buildVerifyEmailTarget(safeReturnTo);
+        navigate(verifyTarget.to, { state: verifyTarget.state, replace: true });
+      } else {
+        navigate(safeReturnTo, { replace: true });
+      }
     } catch (err: any) {
       console.error('Hitilafu wakati wa kuingia:', err?.code || 'auth_error');
       let swahiliMessage = 'Imeshindikana kuingia. Tafadhali hakiki barua pepe na nenosiri lako.';
@@ -306,13 +321,14 @@ export const LoginView: React.FC<LoginViewProps> = ({
 };
 
 export const Login: React.FC = () => {
-  const { login, loading, firebaseAuthReady, hasFirebaseSession } = useAuth();
+  const { login, loading, firebaseAuthReady, hasFirebaseSession, emailVerified } = useAuth();
   return (
     <LoginView
       login={login}
       loading={loading}
       firebaseAuthReady={firebaseAuthReady}
       hasFirebaseSession={hasFirebaseSession}
+      emailVerified={emailVerified}
     />
   );
 };

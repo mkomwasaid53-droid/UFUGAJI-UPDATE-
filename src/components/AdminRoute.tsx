@@ -1,14 +1,18 @@
 import React from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { ShieldCheck, ShieldAlert, LogIn, ArrowLeft, Loader2 } from 'lucide-react';
-import { buildFirebaseLoginTarget } from '../utils/authRedirectUtils';
+import { ShieldCheck, ShieldAlert, LogIn, ArrowLeft, Loader2, MailCheck } from 'lucide-react';
+import {
+  buildFirebaseLoginTarget,
+  buildVerifyEmailTarget
+} from '../utils/authRedirectUtils';
 
 export interface AdminRouteViewProps {
   loading: boolean;
   firebaseAuthReady: boolean;
   adminStatusReady: boolean;
   hasFirebaseSession: boolean;
+  emailVerified?: boolean;
   isAdmin: boolean;
   userEmail?: string | null;
   userDisplayName?: string | null;
@@ -21,6 +25,7 @@ export const AdminRouteView: React.FC<AdminRouteViewProps> = ({
   firebaseAuthReady,
   adminStatusReady,
   hasFirebaseSession,
+  emailVerified = true,
   isAdmin,
   userEmail,
   userDisplayName,
@@ -47,10 +52,57 @@ export const AdminRouteView: React.FC<AdminRouteViewProps> = ({
     );
   }
 
-  // Strictly requires a genuine Firebase Auth session AND server-verified Admin grant.
-  // Local-only sessions or frontend User.role flags NEVER grant Admin route access.
-  if (hasFirebaseSession && isAdmin) {
+  // Strictly requires a genuine, email-verified Firebase Auth session AND server-verified Admin grant.
+  // Local-only sessions, unverified emails, or frontend User.role flags NEVER grant Admin route access.
+  if (hasFirebaseSession && emailVerified === true && isAdmin) {
     return <>{children}</>;
+  }
+
+  // Authenticated Firebase user with unverified email -> block Admin Panel and guide to /verify-email
+  if (hasFirebaseSession && emailVerified === false) {
+    const verifyTarget = buildVerifyEmailTarget(location);
+    return (
+      <div
+        data-testid="admin-route-email-unverified"
+        className="min-h-screen bg-stone-100 flex items-center justify-center p-4"
+      >
+        <div className="w-full max-w-md bg-white rounded-3xl p-6 sm:p-8 shadow-xl border border-stone-200 space-y-6">
+          <div className="text-center space-y-3">
+            <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center mx-auto text-amber-700">
+              <MailCheck className="w-8 h-8" />
+            </div>
+            <h1 className="text-xl font-black text-stone-900">
+              Thibitisha Barua Pepe Yako Kwanza
+            </h1>
+            <p className="text-xs text-stone-600 leading-relaxed">
+              Barua pepe <strong className="text-stone-800">{userEmail || 'yako'}</strong> haijathibitishwa bado kwenye Firebase Authentication. Watumiaji ambao hawajathibitisha barua pepe hawaruhusiwi kufikia Paneli ya Usimamizi (HTTP 403).
+            </p>
+          </div>
+
+          <div className="space-y-3">
+            <Link
+              to={verifyTarget.to}
+              state={verifyTarget.state}
+              id="admin-route-go-verify-btn"
+              className="w-full py-3.5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm rounded-xl flex items-center justify-center gap-2 shadow-md transition-colors"
+            >
+              <MailCheck className="w-4 h-4" />
+              <span>Nenda Kuthibitisha Barua Pepe</span>
+            </Link>
+          </div>
+
+          <div className="pt-2 border-t border-stone-100 text-center">
+            <Link
+              to="/daktari"
+              className="inline-flex items-center gap-1.5 text-xs text-stone-500 hover:text-stone-800 font-medium"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Vinjari Orodha ya Umma ya Daktari</span>
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   // Unauthenticated or lacking genuine Firebase Auth session -> prompt genuine Firebase Email/Password sign-in
@@ -146,6 +198,7 @@ export const AdminRoute: React.FC<AdminRouteProps> = ({ children }) => {
     firebaseAuthReady,
     adminStatusReady,
     hasFirebaseSession,
+    emailVerified,
     isAdmin
   } = useAuth();
 
@@ -155,6 +208,7 @@ export const AdminRoute: React.FC<AdminRouteProps> = ({ children }) => {
       firebaseAuthReady={firebaseAuthReady}
       adminStatusReady={adminStatusReady}
       hasFirebaseSession={hasFirebaseSession}
+      emailVerified={emailVerified}
       isAdmin={isAdmin}
       userEmail={currentUser?.email ?? null}
       userDisplayName={currentUser?.displayName ?? null}

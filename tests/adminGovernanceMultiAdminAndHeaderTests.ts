@@ -116,7 +116,8 @@ async function withGovernanceHttpHarness<T>(
       uid: u.uid,
       email: u.email,
       displayName: uid === secondAdminUid ? 'Neema Msimamizi' : 'Mtumiaji Halisi',
-      disabled: false
+      disabled: false,
+      emailVerified: true
     };
   });
 

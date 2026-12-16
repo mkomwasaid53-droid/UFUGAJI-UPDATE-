@@ -16,6 +16,22 @@ import { UserProfile, UserRole } from '../types';
 import { SellerProfile } from '../types/marketplace';
 import { adminGovernanceClientService } from '../services/adminGovernanceClientService';
 import type { PlatformAdminLevel } from '../types/adminGovernance';
+import {
+  checkFirebaseVerificationStatus,
+  isFirebaseUserEmailVerified,
+  sendFirebaseVerificationEmail,
+  type CheckEmailVerificationResult,
+  type SendVerificationEmailResult
+} from '../services/emailVerificationService';
+
+export interface SignupResult {
+  verificationEmailSent: boolean;
+  verificationError: string | null;
+}
+
+export interface LoginResult {
+  emailVerified: boolean;
+}
 
 interface AuthContextType {
   currentUser: FirebaseUser | any | null;
@@ -29,6 +45,8 @@ interface AuthContextType {
   firebaseAuthReady: boolean;
   /** True ONLY when a genuine Firebase Auth SDK user (`auth.currentUser`) is signed in. */
   hasFirebaseSession: boolean;
+  /** Authoritative Firebase Auth `emailVerified === true` status (never reads Firestore or localStorage). */
+  emailVerified: boolean;
   /** True once server-authoritative Admin status verification has completed for the current Firebase user. */
   adminStatusReady: boolean;
   isAdmin: boolean;
@@ -44,9 +62,12 @@ interface AuthContextType {
     phone?: string,
     location?: string,
     mainLivestock?: string[],
-    livestockTypes?: string[]
-  ) => Promise<void>;
-  login: (email: string, password: string) => Promise<void>;
+    livestockTypes?: string[],
+    options?: { returnTo?: string | null }
+  ) => Promise<SignupResult>;
+  login: (email: string, password: string) => Promise<LoginResult>;
+  checkEmailVerification: () => Promise<CheckEmailVerificationResult>;
+  resendVerificationEmail: (options?: { returnTo?: string | null }) => Promise<SendVerificationEmailResult>;
   reauthenticateWithPassword: (password: string) => Promise<void>;
   loginAsAdmin: () => Promise<void>;
   logout: () => Promise<void>;
@@ -80,6 +101,7 @@ async function safeFirestoreGet<T>(promise: Promise<T>, timeoutMs = 2500): Promi
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [firebaseEmailVerified, setFirebaseEmailVerified] = useState<boolean>(false);
   const [firebaseAuthReady, setFirebaseAuthReady] = useState<boolean>(false);
   const [adminStatusReady, setAdminStatusReady] = useState<boolean>(false);
   const [serverAdminStatus, setServerAdminStatus] = useState<{
@@ -217,9 +239,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   // Fetch server-authoritative Admin status from `/api/admin/governance/me` using a genuine Firebase ID token.
-  // Never trusts localStorage or `/users/{uid}.role` alone, and never mutates User.role.
+  // Never trusts localStorage or `/users/{uid}.role` alone, never grants Admin to unverified emails,
+  // and never mutates User.role.
   const verifyServerAdminStatus = async (user: FirebaseUser | null) => {
-    if (!user) {
+    if (!user || !isFirebaseUserEmailVerified(user)) {
       setServerAdminStatus({ isAdmin: false, isSuperAdmin: false, adminLevel: null });
       setAdminStatusReady(true);
       return;
@@ -228,11 +251,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAdminStatusReady(false);
     try {
       const me = await adminGovernanceClientService.fetchMyAdminStatus();
-      setServerAdminStatus({
-        isAdmin: Boolean(me.isAdmin),
-        isSuperAdmin: Boolean(me.isSuperAdmin),
-        adminLevel: me.adminLevel ?? null
-      });
+      const verifiedOnServer = me.emailVerified !== false;
+      setServerAdminStatus(
+        verifiedOnServer
+          ? {
+              isAdmin: Boolean(me.isAdmin),
+              isSuperAdmin: Boolean(me.isSuperAdmin),
+              adminLevel: me.adminLevel ?? null
+            }
+          : { isAdmin: false, isSuperAdmin: false, adminLevel: null }
+      );
     } catch {
       // Fail closed for all non-bootstrap accounts; verified primary bootstrap Admin retains safe continuity
       const isBootstrapPrimary =
@@ -257,10 +285,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (user) {
         setFirebaseUser(user);
         setCurrentUser(user);
+        setFirebaseEmailVerified(isFirebaseUserEmailVerified(user));
         await Promise.all([fetchUserProfile(user), verifyServerAdminStatus(user)]);
       } else {
         setFirebaseUser(null);
         setCurrentUser(null);
+        setFirebaseEmailVerified(false);
         setUserProfile(null);
         setSellerProfile(null);
         setServerAdminStatus({ isAdmin: false, isSuperAdmin: false, adminLevel: null });
@@ -280,8 +310,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     phone?: string,
     location?: string,
     mainLivestock?: string[],
-    livestockTypes?: string[]
-  ) => {
+    livestockTypes?: string[],
+    options?: { returnTo?: string | null }
+  ): Promise<SignupResult> => {
     setLoading(true);
     try {
       let userCredential;
@@ -308,7 +339,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const resolvedLivestock = mainLivestock && mainLivestock.length > 0 ? mainLivestock : ['kuku'];
       const resolvedTypes = livestockTypes && livestockTypes.length > 0 ? livestockTypes : ['Kuku wa Kienyeji'];
 
-      // Primary account document in Firestore: "users/{uid}"
+      // Primary account document in Firestore: "users/{uid}" (preserves existing profile creation; never writes emailVerified)
       const profileData: UserProfile = {
         uid: user.uid,
         email: email.trim().toLowerCase(),
@@ -332,14 +363,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         console.warn('Haikuweza kuhifadhi wasifu kwenye Firestore mara moja:', dbErr);
       }
 
+      // Send verification email via existing Firebase Auth SDK with ActionCodeSettings (never fakes delivery on error)
+      const verificationSendResult = await sendFirebaseVerificationEmail(user, {
+        returnTo: options?.returnTo
+      });
+
+      setFirebaseUser(user);
+      setCurrentUser(user);
+      setFirebaseEmailVerified(isFirebaseUserEmailVerified(user));
+      setFirebaseAuthReady(true);
+      setServerAdminStatus({ isAdmin: false, isSuperAdmin: false, adminLevel: null });
+      setAdminStatusReady(true);
       setUserProfile(profileData);
       setSellerProfile(null);
+
+      return {
+        verificationEmailSent: verificationSendResult.ok,
+        verificationError:
+          verificationSendResult.ok === false ? verificationSendResult.messageSw : null
+      };
     } finally {
       setLoading(false);
     }
   };
 
-  const login = async (email: string, password: string) => {
+  const login = async (email: string, password: string): Promise<LoginResult> => {
     setLoading(true);
     try {
       let userCredential;
@@ -367,16 +415,65 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         // Non-fatal here; downstream authenticated requests also acquire/refresh via SDK
       }
 
+      const verifiedNow = isFirebaseUserEmailVerified(userCredential.user);
       setFirebaseUser(userCredential.user);
       setCurrentUser(userCredential.user);
+      setFirebaseEmailVerified(verifiedNow);
       setFirebaseAuthReady(true);
       await Promise.all([
         fetchUserProfile(userCredential.user),
         verifyServerAdminStatus(userCredential.user)
       ]);
+
+      return { emailVerified: verifiedNow };
     } finally {
       setLoading(false);
     }
+  };
+
+  /**
+   * Authoritative Firebase Email Verification check:
+   * 1. Calls `user.reload()` on the active Firebase Auth user.
+   * 2. Reads refreshed `emailVerified` strictly from Firebase Auth (never Firestore or localStorage).
+   * 3. If verified, calls `getIdToken(true)`, updates AuthContext state, and re-evaluates server Admin status.
+   */
+  const checkEmailVerification = async (): Promise<CheckEmailVerificationResult> => {
+    const activeUser = auth.currentUser ?? firebaseUser;
+    const result = await checkFirebaseVerificationStatus(activeUser, {
+      getCurrentUserAfterReload: () => auth.currentUser ?? activeUser
+    });
+
+    if (result.ok) {
+      const refreshedUser = auth.currentUser ?? activeUser;
+      setFirebaseUser(refreshedUser ?? null);
+      setCurrentUser(refreshedUser ?? null);
+      setFirebaseEmailVerified(result.verified);
+
+      if (result.verified && refreshedUser) {
+        await Promise.all([
+          fetchUserProfile(refreshedUser),
+          verifyServerAdminStatus(refreshedUser)
+        ]);
+      } else {
+        setServerAdminStatus({ isAdmin: false, isSuperAdmin: false, adminLevel: null });
+        setAdminStatusReady(true);
+      }
+    }
+
+    return result;
+  };
+
+  /**
+   * Resends verification email via Firebase Auth SDK `sendEmailVerification(user, actionCodeSettings)`.
+   * Never fakes success when Firebase rejects the request.
+   */
+  const resendVerificationEmail = async (options?: {
+    returnTo?: string | null;
+  }): Promise<SendVerificationEmailResult> => {
+    const activeUser = auth.currentUser ?? firebaseUser;
+    return sendFirebaseVerificationEmail(activeUser, {
+      returnTo: options?.returnTo
+    });
   };
 
   /**
@@ -421,6 +518,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await fbSignOut(auth);
       } catch {}
       setFirebaseUser(null);
+      setFirebaseEmailVerified(false);
+      setServerAdminStatus({ isAdmin: false, isSuperAdmin: false, adminLevel: null });
+      setAdminStatusReady(true);
       setUserProfile(null);
       setSellerProfile(null);
       setCurrentUser(null);
@@ -440,7 +540,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error('Hujaingia kwenye mfumo');
     }
 
-    // Security check: ordinary users cannot modify role or admin authorization fields via saveProfile
+    // Security check: ordinary users cannot modify role, emailVerified, or admin authorization fields via saveProfile
     const rawAny = updatedData as Record<string, any>;
     if (
       rawAny.role !== undefined ||
@@ -450,9 +550,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       rawAny.permissions !== undefined ||
       rawAny.isSuperAdmin !== undefined ||
       rawAny.disabled !== undefined ||
-      rawAny.isSuspended !== undefined
+      rawAny.isSuspended !== undefined ||
+      rawAny.emailVerified !== undefined
     ) {
-      throw new Error('Huruhusiwi kubadilisha mamlaka ya usalama au role kupitia saveProfile.');
+      throw new Error('Huruhusiwi kubadilisha mamlaka ya usalama, uthibitisho wa barua pepe, au role kupitia saveProfile.');
     }
 
     const now = new Date().toISOString();
@@ -568,12 +669,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Ordinary User.role stays intact (including 'farmer' for delegated multi-Admins).
   const role: UserRole | null = userProfile?.role || (currentUser ? 'farmer' : null);
 
-  // Admin state is strictly gated on a genuine Firebase Auth session + server-verified Admin grant.
-  // Never trusts localStorage sessions or User.role === 'admin' alone.
+  // Admin state is strictly gated on a genuine, email-verified Firebase Auth session + server-verified Admin grant.
+  // Never trusts localStorage sessions, Firestore emailVerified fields, or User.role === 'admin' alone.
   const hasFirebaseSession = Boolean(firebaseUser);
-  const isAdmin = hasFirebaseSession && serverAdminStatus.isAdmin;
-  const isSuperAdmin = hasFirebaseSession && serverAdminStatus.isSuperAdmin;
-  const adminLevel = hasFirebaseSession ? serverAdminStatus.adminLevel : null;
+  const emailVerified = hasFirebaseSession && firebaseEmailVerified === true;
+  const isAdmin = hasFirebaseSession && emailVerified && serverAdminStatus.isAdmin;
+  const isSuperAdmin = hasFirebaseSession && emailVerified && serverAdminStatus.isSuperAdmin;
+  const adminLevel = hasFirebaseSession && emailVerified ? serverAdminStatus.adminLevel : null;
 
   // Deterministic Seller Capability Check:
   // Seller capability is active if sellerProfile exists and has a businessName/location
@@ -595,6 +697,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         loading,
         firebaseAuthReady,
         hasFirebaseSession,
+        emailVerified,
         adminStatusReady,
         isAdmin,
         isSuperAdmin,
@@ -604,6 +707,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         hasSellerCapability,
         signup,
         login,
+        checkEmailVerification,
+        resendVerificationEmail,
         reauthenticateWithPassword,
         loginAsAdmin,
         logout,

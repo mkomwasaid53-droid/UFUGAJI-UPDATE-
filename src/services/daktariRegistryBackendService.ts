@@ -1077,6 +1077,27 @@ export async function verifyDaktariAdminRequest(input: {
     };
   }
 
+  // 6b. Enforce verified Firebase Auth email claim strictly from verified ID token
+  //     (never trusts request body, custom headers, or Firestore /users/{uid}.emailVerified).
+  if (!emailVerified) {
+    recordFailedAuthAttempt(clientKey, nowMs);
+    logDaktariSecurityEvent({
+      requestId: reqId,
+      action,
+      actorAdminUid: resolvedUid,
+      outcome: 'DENIED_403',
+      reasonCode: 'EMAIL_VERIFICATION_REQUIRED',
+      safeSummary: `Authenticated user ${resolvedUid} with unverified email denied admin access.`
+    });
+    return {
+      authorized: false,
+      statusCode: 403,
+      code: 'EMAIL_VERIFICATION_REQUIRED',
+      error:
+        'Barua pepe yako haijathibitishwa bado. Tafadhali thibitisha barua pepe yako ili kuendelea.'
+    };
+  }
+
   // 7. Authoritative multi-Admin lookup in server-only `/platformAdminGrants/{uid}`
   //    - Supports multiple distinct Firebase Auth UIDs without mutating `/users/{uid}.role` (farmer stays farmer).
   //    - Revoked grants take effect immediately on the next server check (even if stale claims exist).
@@ -1267,6 +1288,7 @@ export async function resolveAuthenticatedPlatformAdminStatus(input: {
       statusCode: 200;
       uid: string;
       email: string | null;
+      emailVerified: boolean;
       isAdmin: boolean;
       isSuperAdmin: boolean;
       adminLevel: PlatformAdminLevel | null;
@@ -1352,6 +1374,22 @@ export async function resolveAuthenticatedPlatformAdminStatus(input: {
     };
   }
   const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : null;
+  const emailVerified = claims.email_verified === true;
+
+  // Unverified Firebase Auth accounts NEVER receive Admin or SUPER_ADMIN privileges.
+  if (!emailVerified) {
+    return {
+      authenticated: true,
+      statusCode: 200,
+      uid,
+      email,
+      emailVerified: false,
+      isAdmin: false,
+      isSuperAdmin: false,
+      adminLevel: null,
+      authSource: null
+    };
+  }
 
   const adminCheck = await verifyDaktariAdminRequest({
     headers,
@@ -1377,6 +1415,7 @@ export async function resolveAuthenticatedPlatformAdminStatus(input: {
       statusCode: 200,
       uid: adminCheck.actorAdminUid,
       email: adminCheck.actorEmail ?? email,
+      emailVerified: true,
       isAdmin: true,
       isSuperAdmin: Boolean(adminCheck.isSuperAdmin),
       adminLevel: adminCheck.adminLevel ?? 'ADMIN',
@@ -1389,6 +1428,7 @@ export async function resolveAuthenticatedPlatformAdminStatus(input: {
     statusCode: 200,
     uid,
     email,
+    emailVerified: true,
     isAdmin: false,
     isSuperAdmin: false,
     adminLevel: null,
@@ -1810,16 +1850,19 @@ export async function verifyAuthenticatedFirebaseUser(input: {
     safeSummary: 'Authenticated Firebase user verified without role elevation.'
   });
 
+  // Authoritative email verification status strictly from verified Firebase ID token AND Firebase Auth user record.
+  // NEVER trusts Firestore `/users/{uid}.emailVerified`, request body, or custom headers.
+  const tokenEmailVerified = verifiedClaims.email_verified === true;
+  const authRecordEmailVerified =
+    typeof authUser.emailVerified === 'boolean' ? authUser.emailVerified : true;
+
   return {
     authenticated: true,
     statusCode: 200,
     code: 'AUTHENTICATED',
     uid: resolvedUid,
     email: resolvedEmail,
-    emailVerified:
-      typeof authUser.emailVerified === 'boolean'
-        ? authUser.emailVerified
-        : verifiedClaims.email_verified === true,
+    emailVerified: tokenEmailVerified && authRecordEmailVerified,
     role: resolvedRole,
     authTimeSeconds:
       typeof verifiedClaims.auth_time === 'number' ? verifiedClaims.auth_time : null
